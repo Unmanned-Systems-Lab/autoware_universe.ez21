@@ -202,7 +202,16 @@ geometry_msgs::msg::Point calcLongitudinalOffsetGoalPoint(
   const auto offset_point = autoware::motion_utils::calcLongitudinalOffsetPoint(
     points, nearest_segment_idx, offset_length + offset);
 
-  return offset_point ? offset_point.value() : points.at(nearest_segment_idx + 1);
+  if (offset_point) {
+    return *offset_point;
+  }
+  // When the requested lookahead exceeds the remaining bound, use its mapped endpoint.
+  const double remaining_length = autoware::motion_utils::calcSignedArcLength(
+    points, nearest_segment_idx, points.size() - 1);
+  if (offset_length + offset > remaining_length) {
+    return points.back();
+  }
+  return points.at(nearest_segment_idx + 1);
 }
 
 std::vector<lanelet::ConstPoint3d> extractBoundFromPolygon(

@@ -201,7 +201,9 @@ public:
   void resetCurrentRouteLanelet(const std::shared_ptr<PlannerData> & data)
   {
     lanelet::ConstLanelet ret{};
-    data->route_handler->getClosestLaneletWithinRoute(data->self_odometry->pose.pose, &ret);
+    if (!data->route_handler->getClosestLaneletWithinRoute(data->self_odometry->pose.pose, &ret)) {
+      return;
+    }
     *current_route_lanelet_ = ret;
   }
 
@@ -424,6 +426,7 @@ public:
   {
     std::for_each(manager_ptrs_.begin(), manager_ptrs_.end(), [](const auto & m) { m->reset(); });
     *current_route_lanelet_ = std::nullopt;
+    last_valid_reference_path_.reset();
     resetProcessingTime();
     for (auto & planner_manager_slot : planner_manager_slots_) {
       planner_manager_slot.reset();
@@ -513,7 +516,9 @@ public:
   void resetCurrentRouteLanelet(const std::shared_ptr<PlannerData> & data)
   {
     lanelet::ConstLanelet ret{};
-    data->route_handler->getClosestLaneletWithinRoute(data->self_odometry->pose.pose, &ret);
+    if (!data->route_handler->getClosestLaneletWithinRoute(data->self_odometry->pose.pose, &ret)) {
+      return;
+    }
     RCLCPP_DEBUG(logger_, "update current route lanelet. id:%ld", ret.id());
     *current_route_lanelet_ = ret;
   }

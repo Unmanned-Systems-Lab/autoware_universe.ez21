@@ -31,6 +31,7 @@ ament_auto_add_library(autoware_path_optimizer SHARED
   src/vehicle_model/vehicle_model_bicycle_kinematics.cpp
   # utils
   src/utils/trajectory_utils.cpp
+  src/utils/lateral_tolerance.cpp
   src/utils/geometry_utils.cpp
 )
 

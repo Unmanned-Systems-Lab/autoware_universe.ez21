@@ -84,6 +84,14 @@
               "description": "Backward length for backward trajectory from base_link [m].",
               "default": 5.0
             },
+            "lateral_boundary_tolerance_m": {
+              "type": "number", "minimum": 0.0, "default": 0.0,
+              "description": "Lateral footprint overrun allowed on the surveyed map, in meters."
+            },
+            "lateral_boundary_tolerance_map_sha1": {
+              "type": "string", "default": "",
+              "description": "SHA-1 of the surveyed LaneletMapBin data. Other maps use zero tolerance."
+            },
             "vehicle_stop_margin_outside_drivable_area": {
               "type": "number",
               "description": "Vehicle stop margin to let the vehicle stop before the calculated stop point if it is calculated outside the drivable area [m].",

@@ -173,24 +173,28 @@ std::vector<std::string> BehaviorPathPlannerNode::getRunningModules()
 
 void BehaviorPathPlannerNode::takeData()
 {
-  // route
-  {
-    const auto msg = route_subscriber_.take_data();
-    if (msg) {
-      if (msg->segments.empty()) {
-        RCLCPP_ERROR(get_logger(), "input route is empty. ignored");
-      } else {
-        route_ptr_ = msg;
-        has_received_route_ = true;
-      }
-    }
-  }
   // map
   {
     const auto msg = vector_map_subscriber_.take_data();
     if (msg) {
       map_ptr_ = msg;
       has_received_map_ = true;
+    }
+  }
+  // route
+  {
+    const auto msg = route_subscriber_.take_data();
+    if (msg) {
+      if (msg->segments.empty()) {
+        RCLCPP_ERROR(get_logger(), "input route is empty. ignored");
+      } else if (
+        map_ptr_ && rclcpp::Time(msg->header.stamp).nanoseconds() != 0 &&
+        rclcpp::Time(msg->header.stamp) < rclcpp::Time(map_ptr_->header.stamp)) {
+        RCLCPP_WARN(get_logger(), "Ignoring route stamped before the current map");
+      } else {
+        route_ptr_ = msg;
+        has_received_route_ = true;
+      }
     }
   }
   // velocity
@@ -316,7 +320,34 @@ void BehaviorPathPlannerNode::run()
 {
   const auto stamp = this->now();
 
+  const bool had_map = static_cast<bool>(map_ptr_);
   takeData();
+
+  if (has_received_map_) {
+    has_received_map_ = false;
+    std::unique_lock<std::mutex> lk_pd(mutex_pd_);
+    std::unique_lock<std::mutex> lk_manager(mutex_manager_);
+    if (had_map) {
+      planner_manager_->reset();
+      planner_data_->route_handler->clearRoute();
+      planner_data_->prev_modified_goal.reset();
+      planner_data_->prev_route_id.reset();
+      planner_data_->prev_output_path = std::make_shared<PathWithLaneId>();
+    }
+    // Different DDS topics can be delivered out of order. Retry a route stamped for
+    // this map even if it was already tried against the previous map.
+    if (route_ptr_) {
+      const rclcpp::Time route_stamp(route_ptr_->header.stamp);
+      const rclcpp::Time map_stamp(map_ptr_->header.stamp);
+      if (route_stamp.nanoseconds() != 0 && map_stamp.nanoseconds() != 0) {
+        has_received_route_ = route_stamp >= map_stamp;
+      }
+      if (!has_received_route_) {
+        route_ptr_.reset();
+      }
+    }
+    planner_data_->route_handler->setMap(*map_ptr_);
+  }
 
   if (!isDataReady()) {
     return;
@@ -327,16 +358,6 @@ void BehaviorPathPlannerNode::run()
   // behavior_path_planner runs only in LANE DRIVING scenario.
   if (current_scenario_->current_scenario != Scenario::LANEDRIVING) {
     return;
-  }
-
-  // check for map update
-  LaneletMapBin::ConstSharedPtr map_ptr{nullptr};
-  {
-    if (has_received_map_) {
-      // Note: duplicating the shared_ptr prevents the data from being deleted by another thread!
-      map_ptr = map_ptr_;
-      has_received_map_ = false;
-    }
   }
 
   // check for route update
@@ -350,11 +371,6 @@ void BehaviorPathPlannerNode::run()
   }
 
   std::unique_lock<std::mutex> lk_pd(mutex_pd_);  // for planner_data_
-
-  // update map
-  if (map_ptr) {
-    planner_data_->route_handler->setMap(*map_ptr);
-  }
 
   std::unique_lock<std::mutex> lk_manager(mutex_manager_);  // for planner_manager_
 
@@ -373,7 +389,13 @@ void BehaviorPathPlannerNode::run()
       planner_manager_->reset();
       planner_manager_->resetCurrentRouteLanelet(planner_data_);
       planner_data_->prev_modified_goal.reset();
+      planner_data_->prev_output_path = std::make_shared<PathWithLaneId>();
     }
+  }
+  if (!planner_data_->route_handler->isHandlerReady()) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000, "Waiting for a route compatible with the current map");
+    return;
   }
   const auto controlled_by_autoware_autonomously =
     planner_data_->operation_mode->mode == OperationModeState::AUTONOMOUS &&

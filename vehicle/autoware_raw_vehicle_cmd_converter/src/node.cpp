@@ -15,6 +15,7 @@
 #include "autoware_raw_vehicle_cmd_converter/node.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,24 @@
 
 namespace autoware::raw_vehicle_cmd_converter
 {
+namespace
+{
+constexpr auto input_timeout = std::chrono::milliseconds(200);
+
+bool isFresh(
+  const builtin_interfaces::msg::Time & stamp, const std::chrono::steady_clock::time_point received,
+  const rclcpp::Time & now, const std::chrono::steady_clock::time_point steady_now)
+{
+  // Match the C-Car interface's 200 ms command lifetime, even if ROS time stops advancing.
+  if (stamp.sec < 0 || stamp.nanosec >= 1000000000U || (stamp.sec == 0 && stamp.nanosec == 0)) {
+    return false;
+  }
+  const auto age_ns = (now - rclcpp::Time(stamp, now.get_clock_type())).nanoseconds();
+  return age_ns >= 0 && std::chrono::nanoseconds(age_ns) <= input_timeout &&
+         steady_now - received <= input_timeout;
+}
+}  // namespace
+
 RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
   const rclcpp::NodeOptions & node_options)
 : Node("autoware_raw_vehicle_cmd_converter_node", node_options)
@@ -32,10 +51,68 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
   const auto csv_path_brake_map = declare_parameter<std::string>("csv_path_brake_map");
   convert_accel_cmd_ = declare_parameter<bool>("convert_accel_cmd");
   convert_brake_cmd_ = declare_parameter<bool>("convert_brake_cmd");
+  require_defined_acceleration_ = declare_parameter<bool>("require_defined_acceleration", false);
+  enable_gear_throttle_interlock_ = declare_parameter<bool>("enable_gear_throttle_interlock", false);
+  startup_throttle_duration_ = declare_parameter<double>("startup_throttle_duration", 0.0);
+  startup_throttle_limit_ = declare_parameter<double>("startup_throttle_limit", 0.15);
+  if (!std::isfinite(startup_throttle_duration_) || startup_throttle_duration_ < 0.0 ||
+      !std::isfinite(startup_throttle_limit_) || startup_throttle_limit_ < 0.0 ||
+      startup_throttle_limit_ > 1.0) {
+    throw std::invalid_argument("Invalid startup throttle duration or normalized limit.");
+  }
+  if (startup_throttle_duration_ > 0.0) {
+    if (!enable_gear_throttle_interlock_) {
+      throw std::invalid_argument("Startup throttle limiting requires the gear throttle interlock.");
+    }
+    // The gate periodically republishes its applied mode with the stamp of the last change.
+    // Use a volatile subscription and receipt time so an old retained state cannot arm the ramp.
+    sub_startup_gate_mode_ = create_subscription<OperationModeState>(
+      "/control/vehicle_cmd_gate/operation_mode", 1, [this](OperationModeState::ConstSharedPtr msg) {
+        const auto received = SteadyClock::now();
+        if (received - startup_mode_received_ > input_timeout ||
+            msg->mode != OperationModeState::AUTONOMOUS || !msg->is_autoware_control_enabled ||
+            msg->is_in_transition) {
+          resetStartupThrottle();
+        }
+        startup_gate_mode_ = msg;
+        startup_mode_received_ = received;
+      });
+  }
+  if (enable_gear_throttle_interlock_) {
+    sub_gear_command_ = create_subscription<GearCommand>(
+      "~/input/gear_command", 1, [this](GearCommand::ConstSharedPtr msg) {
+        const auto received = SteadyClock::now();
+        if (startup_throttle_duration_ > 0.0 &&
+            (received - gear_command_received_ > input_timeout || !gear_command_ ||
+             msg->command != gear_command_->command)) {
+          resetStartupThrottle();
+        }
+        gear_command_ = msg;
+        gear_command_received_ = received;
+      });
+    sub_gear_status_ = create_subscription<GearReport>(
+      "~/input/gear_status", 1, [this](GearReport::ConstSharedPtr msg) {
+        const auto received = SteadyClock::now();
+        if (startup_throttle_duration_ > 0.0 &&
+            (received - gear_status_received_ > input_timeout || !gear_status_ ||
+             msg->report != gear_status_->report)) {
+          resetStartupThrottle();
+        }
+        gear_status_ = msg;
+        gear_status_received_ = received;
+      });
+  }
   max_accel_cmd_ = declare_parameter<double>("max_throttle");
   max_brake_cmd_ = declare_parameter<double>("max_brake");
   max_steer_cmd_ = declare_parameter<double>("max_steer");
   min_steer_cmd_ = declare_parameter<double>("min_steer");
+  limit_passthrough_steer_ = declare_parameter<bool>("limit_passthrough_steer", false);
+  if (
+    limit_passthrough_steer_ &&
+    (!std::isfinite(min_steer_cmd_) || !std::isfinite(max_steer_cmd_) ||
+     min_steer_cmd_ > max_steer_cmd_)) {
+    throw std::invalid_argument("Passthrough steering limits must be finite and ordered");
+  }
   is_debugging_ = declare_parameter<bool>("is_debugging");
   // for steering steer controller
   use_steer_ff_ = declare_parameter<bool>("use_steer_ff");
@@ -171,6 +248,10 @@ void RawVehicleCommandConverterNode::publishActuationCmd()
   double desired_steer_cmd = 0.0;
   ActuationCommandStamped actuation_cmd;
   const double acc = control_cmd.longitudinal.acceleration;
+  if (enable_gear_throttle_interlock_ && !std::isfinite(acc)) {
+    withdrawThrottle(*control_cmd_ptr_);
+    return;
+  }
   const double vel = current_odometry_->twist.twist.linear.x;
   const double steer = control_cmd.lateral.steering_tire_angle;
   const double steer_rate = control_cmd.lateral.steering_tire_rotation_rate;
@@ -192,6 +273,9 @@ void RawVehicleCommandConverterNode::publishActuationCmd()
   if (!convert_steer_cmd_method_.has_value()) {
     // if conversion is disabled use steering angle as steer cmd
     desired_steer_cmd = steer;
+    if (limit_passthrough_steer_ && std::isfinite(steer)) {
+      desired_steer_cmd = std::clamp(steer, min_steer_cmd_, max_steer_cmd_);
+    }
   } else if (convert_steer_cmd_method_.value() == "vgr") {
     // NOTE: When using variable gear ratio,
     // the actuation cmd is the steering wheel angle,
@@ -207,6 +291,19 @@ void RawVehicleCommandConverterNode::publishActuationCmd()
   actuation_cmd.actuation.accel_cmd = desired_accel_cmd;
   actuation_cmd.actuation.brake_cmd = desired_brake_cmd;
   actuation_cmd.actuation.steer_cmd = desired_steer_cmd;
+  if (enable_gear_throttle_interlock_) {
+    if (
+      !control_cmd_ptr_->longitudinal.is_defined_acceleration ||
+      !control_cmd.longitudinal.is_defined_acceleration || !gearPermitsThrottle()) {
+      actuation_cmd.actuation.accel_cmd = 0.0;
+      resetStartupThrottle();
+    } else if (startup_throttle_duration_ > 0.0) {
+      actuation_cmd.actuation.accel_cmd =
+        limitStartupThrottle(control_cmd, desired_accel_cmd, desired_brake_cmd);
+    }
+    last_finite_actuation_ = actuation_cmd;
+    last_finite_actuation_received_ = SteadyClock::now();
+  }
   pub_actuation_cmd_->publish(actuation_cmd);
 
   // Calculate and publish the time difference
@@ -287,9 +384,117 @@ double RawVehicleCommandConverterNode::calculateBrakeMap(
   return desired_brake_cmd;
 }
 
+bool RawVehicleCommandConverterNode::gearPermitsThrottle() const
+{
+  if (!gear_command_ || !gear_status_ || gear_command_->command != gear_status_->report) {
+    return false;
+  }
+  const auto gear = gear_command_->command;
+  const auto current_time = now();
+  const auto steady_now = SteadyClock::now();
+  return (gear == GearCommand::DRIVE || gear == GearCommand::REVERSE) &&
+         isFresh(gear_command_->stamp, gear_command_received_, current_time, steady_now) &&
+         isFresh(gear_status_->stamp, gear_status_received_, current_time, steady_now);
+}
+
+void RawVehicleCommandConverterNode::resetStartupThrottle()
+{
+  startup_begin_.reset();
+  startup_vehicle_moved_ = false;
+}
+
+double RawVehicleCommandConverterNode::limitStartupThrottle(
+  const Control & control, const double request, const double brake)
+{
+  const auto steady_now = SteadyClock::now();
+  if (!startup_gate_mode_ || steady_now - startup_mode_received_ > input_timeout) {
+    resetStartupThrottle();
+    return 0.0;
+  }
+  const auto & mode = *startup_gate_mode_;
+  if (!mode.is_in_transition &&
+      (mode.mode == OperationModeState::LOCAL || mode.mode == OperationModeState::REMOTE)) {
+    return brake > 0.0 ? 0.0 : request;
+  }
+
+  const auto timestamp = now();
+  const auto & velocity = current_odometry_->twist.twist.linear;
+  const double speed = std::hypot(velocity.x, velocity.y);
+  const double target = control.longitudinal.velocity;
+  if (mode.mode != OperationModeState::AUTONOMOUS || !mode.is_autoware_control_enabled ||
+      mode.is_in_transition || !std::isfinite(target) || !std::isfinite(speed) ||
+      !std::isfinite(request) || !std::isfinite(brake) ||
+      !isFresh(control.stamp, startup_control_received_, timestamp, steady_now) ||
+      !isFresh(current_odometry_->header.stamp, startup_odometry_received_, timestamp, steady_now)) {
+    resetStartupThrottle();
+    return 0.0;
+  }
+  // Match the shift decider's direction deadband and avoid rearming on a rolling pedal release.
+  const bool travel_requested = gear_command_->command == GearCommand::DRIVE ? target > 0.01 : target < -0.01;
+  const bool propulsion = travel_requested && brake <= 0.0 && request > 0.0;
+  if (speed <= 0.05 && (startup_vehicle_moved_ || !propulsion)) {
+    resetStartupThrottle();
+  } else if (speed >= 0.10) {
+    startup_vehicle_moved_ = true;
+  }
+  if (!propulsion) {
+    return 0.0;
+  }
+  if (!startup_begin_) {
+    startup_begin_ = steady_now;
+  }
+  const double elapsed = std::chrono::duration<double>(steady_now - *startup_begin_).count();
+  const double progress = std::min(elapsed / startup_throttle_duration_, 1.0);
+  return std::min(request, startup_throttle_limit_ +
+                           progress * std::max(0.0, request - startup_throttle_limit_));
+}
+
+void RawVehicleCommandConverterNode::withdrawThrottle(const Control & control)
+{
+  resetStartupThrottle();
+  // A nonfinite acceleration cannot be converted to a brake demand. Withdraw propulsion once
+  // using the last fresh brake and steer, then let the interface's stale-command stop take over.
+  if (
+    last_finite_actuation_ && isFresh(
+      last_finite_actuation_->header.stamp, last_finite_actuation_received_, now(),
+      SteadyClock::now())) {
+    last_finite_actuation_->header.stamp = control.stamp;
+    last_finite_actuation_->actuation.accel_cmd = 0.0;
+    pub_actuation_cmd_->publish(*last_finite_actuation_);
+  }
+  last_finite_actuation_.reset();
+}
+
 void RawVehicleCommandConverterNode::onControlCmd(const Control::ConstSharedPtr msg)
 {
-  current_odometry_ = sub_odometry_.take_data();
+  if (enable_gear_throttle_interlock_ && !std::isfinite(msg->longitudinal.acceleration)) {
+    withdrawThrottle(*msg);
+    return;
+  }
+  if (
+    !enable_gear_throttle_interlock_ && require_defined_acceleration_ &&
+    (!msg->longitudinal.is_defined_acceleration || !std::isfinite(msg->longitudinal.acceleration))) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 5000,
+      "Skipping control command with undefined or nonfinite acceleration");
+    return;
+  }
+  const auto odometry = sub_odometry_.take_data();
+  if (startup_throttle_duration_ > 0.0) {
+    const auto received = SteadyClock::now();
+    if (received - startup_control_received_ > input_timeout ||
+        received - startup_odometry_received_ > input_timeout) {
+      resetStartupThrottle();
+    }
+    // Latest polling can return the same odometry; duplicates must not renew its freshness.
+    if (odometry && (!current_odometry_ || odometry->header.stamp != current_odometry_->header.stamp)) {
+      startup_odometry_received_ = received;
+    }
+    if (!control_cmd_ptr_ || msg->stamp != control_cmd_ptr_->stamp) {
+      startup_control_received_ = received;
+    }
+  }
+  current_odometry_ = odometry;
   control_cmd_ptr_ = msg;
   control_cmd_stamp_ = msg->stamp;
   publishActuationCmd();

@@ -26,6 +26,16 @@
           "description": "use accel or not",
           "default": "true"
         },
+        "require_defined_acceleration": {
+          "type": "boolean",
+          "description": "Only convert control commands with an explicitly defined finite longitudinal acceleration.",
+          "default": false
+        },
+        "enable_gear_throttle_interlock": {
+          "type": "boolean",
+          "description": "Limit throttle to explicitly defined accelerations with fresh matching DRIVE or REVERSE command and report (200 ms). Preserve calculated brake and steering for finite inputs with undefined acceleration.",
+          "default": false
+        },
         "convert_brake_cmd": {
           "type": "boolean",
           "description": "use brake or not",
@@ -51,7 +61,20 @@
           "description": "debugging mode or not",
           "default": "false"
         },
-        "max_throttle": {
+          "startup_throttle_duration": {
+            "type": "number",
+            "description": "Seconds to release the autonomous departure throttle limit; zero disables it.",
+            "default": 0.0,
+            "minimum": 0.0
+          },
+          "startup_throttle_limit": {
+            "type": "number",
+            "description": "Maximum normalized throttle at the first eligible departure command.",
+            "default": 0.15,
+            "minimum": 0.0,
+            "maximum": 1.0
+          },
+          "max_throttle": {
           "type": "number",
           "description": "maximum value of throttle",
           "default": "0.4",
@@ -62,6 +85,11 @@
           "description": "maximum value of brake",
           "default": "0.8",
           "minimum": 0.0
+        },
+        "limit_passthrough_steer": {
+          "type": "boolean",
+          "description": "Limit finite tire angle commands to min_steer and max_steer in passthrough mode.",
+          "default": false
         },
         "max_steer": {
           "type": "number",

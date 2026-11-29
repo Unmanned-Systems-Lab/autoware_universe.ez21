@@ -6,6 +6,7 @@
     convert_accel_cmd: true
     convert_brake_cmd: true
     convert_steer_cmd: false
+    limit_passthrough_steer: false
     use_steer_ff: true
     use_steer_fb: true
     is_debugging: false

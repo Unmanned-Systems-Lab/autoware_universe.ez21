@@ -18,6 +18,11 @@
 #include "autoware/motion_utils/marker/marker_helper.hpp"
 #include "autoware/motion_utils/trajectory/conversion.hpp"
 #include "autoware/path_optimizer/debug_marker.hpp"
+#include "autoware/path_optimizer/utils/lateral_tolerance.hpp"
+
+#include <boost/uuid/detail/sha1.hpp>
+#include <iomanip>
+#include <sstream>
 #include "autoware/path_optimizer/utils/geometry_utils.hpp"
 #include "autoware/path_optimizer/utils/trajectory_utils.hpp"
 #include "rclcpp/time.hpp"
@@ -152,6 +157,34 @@ PathOptimizer::PathOptimizer(const rclcpp::NodeOptions & node_options)
   mpt_optimizer_ptr_ = std::make_shared<MPTOptimizer>(
     this, enable_debug_info_, ego_nearest_param_, vehicle_info_, traj_param_, debug_data_ptr_,
     time_keeper_);
+
+  // A field allowance belongs to the surveyed map. Map switches revert to the strict check.
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  lateral_tolerance_m_ = declare_parameter<double>("common.lateral_boundary_tolerance_m", 0.0, descriptor);
+  const auto expected_map = declare_parameter<std::string>(
+    "common.lateral_boundary_tolerance_map_sha1", "", descriptor);
+  if (!std::isfinite(lateral_tolerance_m_) || lateral_tolerance_m_ < 0.0 ||
+      (lateral_tolerance_m_ > 0.0 &&
+       (expected_map.size() != 40 || expected_map.find_first_not_of("0123456789abcdef") != std::string::npos))) {
+    throw std::invalid_argument("A lateral tolerance requires a finite nonnegative value and a surveyed map digest");
+  }
+  if (lateral_tolerance_m_ > 0.0) {
+    tolerance_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
+      "/map/vector_map", rclcpp::QoS(1).transient_local(),
+      [this, expected_map](autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
+        boost::uuids::detail::sha1 hash;
+        hash.process_bytes(msg->data.data(), msg->data.size());
+        boost::uuids::detail::sha1::digest_type digest;
+        hash.get_digest(digest);
+        std::ostringstream value;
+        value << std::hex << std::setfill('0');
+        for (const auto word : digest) value << std::setw(8) << word;
+        tolerance_map_matches_ = !msg->data.empty() && value.str() == expected_map;
+        RCLCPP_INFO(get_logger(), "Lateral boundary tolerance on this map: %.3f m",
+                    tolerance_map_matches_ ? lateral_tolerance_m_ : 0.0);
+      });
+  }
 
   // reset planners
   // NOTE: This function must be called after core algorithms (e.g. mpt_optimizer_) have been
@@ -550,6 +583,8 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
     mpt_optimizer_ptr_->getNumberOfPoints() - num_points_ignore_drivable_area);
 
   // 3. assign zero velocity to the first point being outside the drivable area
+  const auto allowed = geometry_utils::makeLateralToleranceArea(
+    planner_data.left_bound, planner_data.right_bound, tolerance_map_matches_ ? lateral_tolerance_m_ : 0.0);
   const auto first_outside_idx = [&]() -> std::optional<size_t> {
     for (size_t i = ego_idx; i < static_cast<size_t>(end_idx); ++i) {
       const auto & traj_point = optimized_traj_points.at(i);
@@ -559,7 +594,7 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
         traj_point.pose, planner_data.left_bound, planner_data.right_bound, vehicle_info_,
         use_footprint_polygon_for_outside_drivable_area_check_);
 
-      if (is_outside) {
+      if (is_outside && !(allowed && allowed->covers(traj_point.pose, vehicle_info_))) {
         return i;
       }
     }

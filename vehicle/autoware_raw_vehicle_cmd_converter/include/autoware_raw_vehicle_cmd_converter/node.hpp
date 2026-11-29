@@ -30,13 +30,17 @@
 #include <autoware_control_msgs/msg/control.hpp>
 #include <autoware_internal_debug_msgs/msg/float32_multi_array_stamped.hpp>
 #include <autoware_internal_debug_msgs/msg/float64_stamped.hpp>
+#include <autoware_vehicle_msgs/msg/gear_command.hpp>
+#include <autoware_vehicle_msgs/msg/gear_report.hpp>
 #include <autoware_vehicle_msgs/msg/steering_report.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <tier4_vehicle_msgs/msg/actuation_command_stamped.hpp>
 #include <tier4_vehicle_msgs/msg/actuation_status_stamped.hpp>
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +54,8 @@ using tier4_vehicle_msgs::msg::ActuationStatusStamped;
 using TwistStamped = geometry_msgs::msg::TwistStamped;
 using Odometry = nav_msgs::msg::Odometry;
 using Steering = autoware_vehicle_msgs::msg::SteeringReport;
+using GearCommand = autoware_vehicle_msgs::msg::GearCommand;
+using GearReport = autoware_vehicle_msgs::msg::GearReport;
 using autoware_adapi_v1_msgs::msg::OperationModeState;
 using geometry_msgs::msg::AccelWithCovarianceStamped;
 
@@ -120,12 +126,14 @@ public:
   bool ff_map_initialized_;
   double max_accel_cmd_;
   double max_brake_cmd_;
+  bool limit_passthrough_steer_;
   double max_steer_cmd_;
   double min_steer_cmd_;
   // ros parameter
   bool use_steer_ff_;
   bool use_steer_fb_;
   bool is_debugging_;
+  bool require_defined_acceleration_;
   bool convert_accel_cmd_;                                             //!< @brief use accel or not
   bool convert_brake_cmd_;                                             //!< @brief use brake or not
   std::optional<std::string> convert_steer_cmd_method_{std::nullopt};  //!< @brief method to convert
@@ -151,6 +159,31 @@ public:
   DebugValues debug_steer_;
 
   std::unique_ptr<autoware_utils::LoggerLevelConfigure> logger_configure_;
+
+private:
+  using SteadyClock = std::chrono::steady_clock;
+  bool gearPermitsThrottle() const;
+  void withdrawThrottle(const Control & control);
+  bool enable_gear_throttle_interlock_{false};
+  rclcpp::Subscription<GearCommand>::SharedPtr sub_gear_command_;
+  rclcpp::Subscription<GearReport>::SharedPtr sub_gear_status_;
+  GearCommand::ConstSharedPtr gear_command_;
+  GearReport::ConstSharedPtr gear_status_;
+  SteadyClock::time_point gear_command_received_{};
+  SteadyClock::time_point gear_status_received_{};
+  double startup_throttle_duration_{0.0};
+  double startup_throttle_limit_{0.15};
+  rclcpp::Subscription<OperationModeState>::SharedPtr sub_startup_gate_mode_;
+  OperationModeState::ConstSharedPtr startup_gate_mode_;
+  SteadyClock::time_point startup_mode_received_{};
+  SteadyClock::time_point startup_control_received_{};
+  SteadyClock::time_point startup_odometry_received_{};
+  std::optional<SteadyClock::time_point> startup_begin_;
+  bool startup_vehicle_moved_{false};
+  void resetStartupThrottle();
+  double limitStartupThrottle(const Control & control, double request, double brake);
+  std::optional<ActuationCommandStamped> last_finite_actuation_;
+  SteadyClock::time_point last_finite_actuation_received_{};
 };
 }  // namespace autoware::raw_vehicle_cmd_converter
 

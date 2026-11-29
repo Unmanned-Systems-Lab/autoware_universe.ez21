@@ -15,6 +15,8 @@
 #ifndef AUTOWARE__PATH_OPTIMIZER__NODE_HPP_
 #define AUTOWARE__PATH_OPTIMIZER__NODE_HPP_
 
+#include "autoware_map_msgs/msg/lanelet_map_bin.hpp"
+
 #include "autoware/motion_utils/trajectory/trajectory.hpp"
 #include "autoware/path_optimizer/common_structs.hpp"
 #include "autoware/path_optimizer/mpt_optimizer.hpp"
@@ -144,6 +146,9 @@ protected:  // for the static_centerline_generator package
 
 private:
   double vehicle_stop_margin_outside_drivable_area_;
+  double lateral_tolerance_m_{0.0};
+  bool tolerance_map_matches_{false};
+  rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr tolerance_map_sub_;
 
   std::unique_ptr<autoware_utils::LoggerLevelConfigure> logger_configure_;
 

@@ -132,7 +132,13 @@ BehaviorModuleOutput PlannerManager::run(const std::shared_ptr<PlannerData> & da
   debug_info_.scene_status.clear();
   debug_info_.slot_status.clear();
 
-  if (!current_route_lanelet_->has_value()) resetCurrentRouteLanelet(data);
+  if (!current_route_lanelet_->has_value()) {
+    resetCurrentRouteLanelet(data);
+    if (!current_route_lanelet_->has_value()) {
+      RCLCPP_WARN_THROTTLE(logger_, clock_, 5000, "Waiting for a valid route lanelet");
+      return {};
+    }
+  }
 
   std::for_each(
     manager_ptrs_.begin(), manager_ptrs_.end(), [&data](const auto & m) { m->setData(data); });
