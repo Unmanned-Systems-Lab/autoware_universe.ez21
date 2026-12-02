@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace autoware::operation_mode_transition_manager
@@ -39,6 +40,12 @@ AutonomousMode::AutonomousMode(rclcpp::Node * node)
 
   check_engage_condition_ = node->declare_parameter<bool>("check_engage_condition");
   enable_engage_on_driving_ = node->declare_parameter<bool>("enable_engage_on_driving");
+  engage_standstill_noise_limit_mps_ =
+    node->declare_parameter<double>("engage_standstill_noise_limit_mps", 0.03);
+  if (!std::isfinite(engage_standstill_noise_limit_mps_) ||
+      engage_standstill_noise_limit_mps_ < 0.03 || engage_standstill_noise_limit_mps_ > 0.05) {
+    throw std::invalid_argument("engage_standstill_noise_limit_mps must be between 0.03 and 0.05");
+  }
   nearest_dist_deviation_threshold_ =
     node->declare_parameter<double>("nearest_dist_deviation_threshold");
   nearest_yaw_deviation_threshold_ =
@@ -212,6 +219,32 @@ std::pair<bool, bool> AutonomousMode::hasDangerLateralAcceleration(
   return {has_large_lat_acc, has_large_lat_acc_diff};
 }
 
+bool AutonomousMode::atEngageStandstill(const Odometry & odometry)
+{
+  constexpr double stationary_speed_mps = 0.03;
+  constexpr int64_t noise_window_ns = 200000000;  // Match the C-Car motion feedback timeout.
+  const double speed = std::abs(odometry.twist.twist.linear.x);
+  if (engage_standstill_noise_limit_mps_ == stationary_speed_mps) {
+    return std::isfinite(speed) && speed <= stationary_speed_mps;
+  }
+  const auto sample = rclcpp::Time(odometry.header.stamp, clock_->get_clock_type()).nanoseconds();
+  const auto now = clock_->now().nanoseconds();
+
+  if (!std::isfinite(speed) || speed > engage_standstill_noise_limit_mps_ ||
+      sample <= 0 || sample > now || now - sample > noise_window_ns ||
+      (last_stationary_sample_ns_ && sample < *last_stationary_sample_ns_)) {
+    last_stationary_sample_ns_.reset();
+    return false;
+  }
+  if (speed <= stationary_speed_mps) {
+    last_stationary_sample_ns_ = sample;
+    return true;
+  }
+
+  // A noisy sample cannot establish standstill or renew the allowance by itself.
+  return last_stationary_sample_ns_ && now - *last_stationary_sample_ns_ <= noise_window_ns;
+}
+
 bool AutonomousMode::isModeChangeAvailable(const InputData & input_data)
 {
   if (!input_data.kinematics) return false;
@@ -226,7 +259,7 @@ bool AutonomousMode::isModeChangeAvailable(const InputData & input_data)
   const auto target_control_speed = control_cmd.longitudinal.velocity;
   const auto & param = engage_acceptable_param_;
 
-  if (!enable_engage_on_driving_ && std::fabs(current_speed) > 3.0e-2) {
+  if (!enable_engage_on_driving_ && !atEngageStandstill(kinematics)) {
     RCLCPP_INFO_THROTTLE(
       logger_, *clock_, 3000,
       "Engage unavailable: enable_engage_on_driving is false, and the vehicle is not "

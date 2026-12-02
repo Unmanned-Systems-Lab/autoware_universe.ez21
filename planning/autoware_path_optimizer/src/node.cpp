@@ -170,9 +170,25 @@ PathOptimizer::PathOptimizer(const rclcpp::NodeOptions & node_options)
     throw std::invalid_argument("A lateral tolerance requires a finite nonnegative value and a surveyed map digest");
   }
   if (lateral_tolerance_m_ > 0.0) {
+    // Both subscriptions run in the node's mutually exclusive default callback group.
+    const auto update_margin = [this, expected_map]() {
+      const bool configured_map = !loaded_map_sha1_.empty() && loaded_map_sha1_ == expected_map;
+      const bool verified_map = !loaded_map_sha1_.empty() && loaded_map_sha1_ == verified_map_sha1_;
+      effective_lateral_tolerance_m_ = configured_map ? lateral_tolerance_m_ :
+        (verified_map ? std::min(0.50, lateral_tolerance_m_) : 0.0);
+      RCLCPP_INFO(get_logger(), "Lateral boundary tolerance on this map: %.3f m",
+                  effective_lateral_tolerance_m_);
+    };
+    verified_map_sub_ = create_subscription<std_msgs::msg::String>(
+      "/planning/scenario_planning/lane_driving/motion_planning/c_car_freespace_bypass/verified_map_sha1",
+      rclcpp::QoS(1).transient_local(),
+      [this, update_margin](std_msgs::msg::String::ConstSharedPtr msg) {
+        verified_map_sha1_ = msg->data;
+        update_margin();
+      });
     tolerance_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
       "/map/vector_map", rclcpp::QoS(1).transient_local(),
-      [this, expected_map](autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
+      [this, update_margin](autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
         boost::uuids::detail::sha1 hash;
         hash.process_bytes(msg->data.data(), msg->data.size());
         boost::uuids::detail::sha1::digest_type digest;
@@ -180,9 +196,8 @@ PathOptimizer::PathOptimizer(const rclcpp::NodeOptions & node_options)
         std::ostringstream value;
         value << std::hex << std::setfill('0');
         for (const auto word : digest) value << std::setw(8) << word;
-        tolerance_map_matches_ = !msg->data.empty() && value.str() == expected_map;
-        RCLCPP_INFO(get_logger(), "Lateral boundary tolerance on this map: %.3f m",
-                    tolerance_map_matches_ ? lateral_tolerance_m_ : 0.0);
+        loaded_map_sha1_ = msg->data.empty() ? std::string{} : value.str();
+        update_margin();
       });
   }
 
@@ -584,7 +599,7 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
 
   // 3. assign zero velocity to the first point being outside the drivable area
   const auto allowed = geometry_utils::makeLateralToleranceArea(
-    planner_data.left_bound, planner_data.right_bound, tolerance_map_matches_ ? lateral_tolerance_m_ : 0.0);
+    planner_data.left_bound, planner_data.right_bound, effective_lateral_tolerance_m_);
   const auto first_outside_idx = [&]() -> std::optional<size_t> {
     for (size_t i = ego_idx; i < static_cast<size_t>(end_idx); ++i) {
       const auto & traj_point = optimized_traj_points.at(i);

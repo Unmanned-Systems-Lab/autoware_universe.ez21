@@ -81,6 +81,10 @@ private:
   rclcpp::Logger logger_;
   rclcpp::Clock::SharedPtr clock_;
 
+  bool atEngageStandstill(const Odometry & odometry);
+  double engage_standstill_noise_limit_mps_;
+  std::optional<int64_t> last_stationary_sample_ns_;
+
   bool check_engage_condition_ = true;       // if false, the vehicle is engaged without any checks.
   bool enable_engage_on_driving_ = false;    // if false, engage is not permited on driving
   double nearest_dist_deviation_threshold_;  // [m] for finding nearest index
