@@ -4,6 +4,12 @@
       period: 1.0
       use_fqn: true
 
+/adapi/node/localization:
+  ros__parameters:
+    diagnostic_updater:
+      period: 0.2
+      use_fqn: true
+
 /adapi/node/autoware_state:
   ros__parameters:
     update_rate: 10.0

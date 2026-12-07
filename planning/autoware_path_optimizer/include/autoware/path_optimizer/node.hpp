@@ -15,9 +15,6 @@
 #ifndef AUTOWARE__PATH_OPTIMIZER__NODE_HPP_
 #define AUTOWARE__PATH_OPTIMIZER__NODE_HPP_
 
-#include "autoware_map_msgs/msg/lanelet_map_bin.hpp"
-#include <std_msgs/msg/string.hpp>
-
 #include "autoware/motion_utils/trajectory/trajectory.hpp"
 #include "autoware/path_optimizer/common_structs.hpp"
 #include "autoware/path_optimizer/mpt_optimizer.hpp"
@@ -68,6 +65,8 @@ protected:  // for the static_centerline_generator package
     bool is_driving_forward_{true};
   };
   DrivingDirectionChecker driving_direction_checker_{};
+  // An unsuccessful continuity-constrained solve must not release a moving fallback.
+  std::optional<bool> last_solve_succeeded_;
 
   // argument variables
   autoware::vehicle_info_utils::VehicleInfo vehicle_info_{};
@@ -134,8 +133,6 @@ protected:  // for the static_centerline_generator package
 
   // functions in generateOptimizedTrajectory
   std::vector<TrajectoryPoint> optimizeTrajectory(const PlannerData & planner_data);
-  std::vector<TrajectoryPoint> getPrevOptimizedTrajectory(
-    const std::vector<TrajectoryPoint> & traj_points) const;
   void applyInputVelocity(
     std::vector<TrajectoryPoint> & output_traj_points,
     const std::vector<TrajectoryPoint> & input_traj_points,
@@ -147,12 +144,7 @@ protected:  // for the static_centerline_generator package
 
 private:
   double vehicle_stop_margin_outside_drivable_area_;
-  double lateral_tolerance_m_{0.0};
-  std::string loaded_map_sha1_;
-  std::string verified_map_sha1_;
-  double effective_lateral_tolerance_m_{0.0};
-  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr verified_map_sub_;
-  rclcpp::Subscription<autoware_map_msgs::msg::LaneletMapBin>::SharedPtr tolerance_map_sub_;
+  double lateral_tolerance_m_;
 
   std::unique_ptr<autoware_utils::LoggerLevelConfigure> logger_configure_;
 

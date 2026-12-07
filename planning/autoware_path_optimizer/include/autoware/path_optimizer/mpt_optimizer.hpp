@@ -181,6 +181,8 @@ public:
   std::optional<std::vector<TrajectoryPoint>> optimizeTrajectory(const PlannerData & planner_data);
   std::optional<std::vector<TrajectoryPoint>> getPrevOptimizedTrajectoryPoints() const;
 
+  bool canTrackPrevious(const geometry_msgs::msg::Pose & ego) const;
+
   void initialize(const bool enable_debug_info, const TrajectoryParam & traj_param);
   void resetPreviousData();
   void onParam(const std::vector<rclcpp::Parameter> & parameters);
@@ -341,8 +343,14 @@ private:
 
   void updateVehicleCircles();
 
+  struct Join
+  {
+    size_t previous_segment;
+    size_t reference_index;
+  };
   std::vector<ReferencePoint> calcReferencePoints(
-    const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points) const;
+    const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points,
+    std::optional<Join> & join) const;
   void updateCurvature(
     std::vector<ReferencePoint> & ref_points,
     const autoware::interpolation::SplineInterpolationPoints2d & ref_points_spline) const;
@@ -363,7 +371,9 @@ private:
   void updateVehicleBounds(
     std::vector<ReferencePoint> & ref_points,
     const autoware::interpolation::SplineInterpolationPoints2d & ref_points_spline) const;
-  void updateFixedPoint(std::vector<ReferencePoint> & ref_points) const;
+  bool anchorToTrackingPath(
+    std::vector<ReferencePoint> & ref_points, const PlannerData & data,
+    std::optional<Join> & join) const;
   void updateDeltaArcLength(std::vector<ReferencePoint> & ref_points) const;
   void updateExtraPoints(std::vector<ReferencePoint> & ref_points) const;
 

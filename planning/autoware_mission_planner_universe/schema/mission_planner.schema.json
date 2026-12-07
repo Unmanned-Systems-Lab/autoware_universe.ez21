@@ -40,6 +40,12 @@
           "default": "1.0",
           "minimum": 0.0
         },
+        "arrival_check_stopped_speed_mps": {
+          "type": "number",
+          "description": "Exclusive upper bound on 3D odometry speed during the arrival dwell (m/s)",
+          "default": 0.001,
+          "exclusiveMinimum": 0.0
+        },
         "goal_angle_threshold_deg": {
           "type": "number",
           "description": "Max goal pose angle for goal approve",

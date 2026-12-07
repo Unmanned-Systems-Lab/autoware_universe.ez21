@@ -46,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -113,6 +114,13 @@ private:
     this, "/system/operation_mode/state", rclcpp::QoS{1}.transient_local()};
   autoware_utils::InterProcessPollingSubscriber<autoware_internal_planning_msgs::msg::VelocityLimit>
     external_limit_max_velocity_subscriber_{this, "/planning/scenario_planning/max_velocity"};
+  static constexpr const char * operator_limit_topic_ =
+    "/planning/scenario_planning/external_velocity_limit_selector/operator_velocity_limit";
+  autoware_utils::InterProcessPollingSubscriber<
+    autoware_internal_planning_msgs::msg::VelocityLimit, autoware_utils::polling_policy::Newest>
+    operator_limit_subscriber_{this, operator_limit_topic_, rclcpp::QoS{1}.transient_local()};
+  double operator_reference_mps_{5.0 / 3.6};
+  bool operator_reference_confirmed_{false};
 
   // publisher
   rclcpp::Publisher<PathWithLaneId>::SharedPtr path_publisher_;
@@ -142,6 +150,7 @@ private:
 
   // setup
   void takeData();
+  void updateOperatorRoadSpeeds(bool map_changed);
   bool isDataReady();
 
   // callback

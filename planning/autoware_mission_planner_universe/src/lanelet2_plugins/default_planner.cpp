@@ -293,7 +293,12 @@ bool DefaultPlanner::is_goal_valid(const geometry_msgs::msg::Pose & goal)
   autoware_utils::LinearRing2d goal_footprint =
     autoware_utils::transform_vector(local_vehicle_footprint, autoware_utils::pose2transform(goal));
   pub_goal_footprint_marker_->publish(visualize_debug_footprint(goal_footprint));
-  const auto polygon_footprint = convert_linear_ring_to_polygon(goal_footprint);
+  // A centered goal on a vehicle-width Lanelet can straddle the serialized
+  // boundary by roundoff. Keep the full length and the physical debug footprint.
+  constexpr double goal_lateral_roundoff_m = 0.001;
+  const auto check_footprint = vehicle_info_.createFootprint(-goal_lateral_roundoff_m, 0.0);
+  const auto polygon_footprint = convert_linear_ring_to_polygon(
+    autoware_utils::transform_vector(check_footprint, autoware_utils::pose2transform(goal)));
 
   // check if goal footprint exceeds lane when the goal isn't in parking_lot
   if (

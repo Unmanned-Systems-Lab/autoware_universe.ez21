@@ -27,6 +27,7 @@ It distributes route requests and planning results according to current MRM oper
 | `arrival_check_longitudinal_undershoot_distance` | double | Longitudinal distance threshold for goal check when the vehicle has not yet reached the goal                               |
 | `arrival_check_longitudinal_overshoot_distance`  | double | Longitudinal distance threshold for goal check when the vehicle has passed the goal                                        |
 | `arrival_check_duration`                         | double | Duration threshold for goal check                                                                                          |
+| `arrival_check_stopped_speed_mps`                | double | 3D odometry speed must stay below this value (m/s) throughout the arrival dwell. Default: 0.001.                           |
 | `goal_angle_threshold`                           | double | Max goal pose angle for goal approve                                                                                       |
 | `enable_correct_goal_pose`                       | bool   | Enabling correction of goal pose according to the closest lanelet orientation                                              |
 | `reroute_time_threshold`                         | double | If the time to the rerouting point at the current velocity is greater than this threshold, rerouting is possible           |

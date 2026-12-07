@@ -45,7 +45,7 @@ private:
   rclcpp::Logger logger_;
 
   // previous variables for isResetRequired
-  std::shared_ptr<std::vector<TrajectoryPoint>> prev_traj_points_ptr_{nullptr};
+  std::shared_ptr<PlannerData> last_solved_input_{nullptr};
   std::shared_ptr<geometry_msgs::msg::Pose> prev_ego_pose_ptr_{nullptr};
 
   // previous variable for isReplanRequired
@@ -60,8 +60,6 @@ private:
   double max_delta_time_sec_;
 
   bool isPathAroundEgoChanged(
-    const PlannerData & planner_data, const std::vector<TrajectoryPoint> & prev_traj_points) const;
-  bool isPathForwardChanged(
     const PlannerData & planner_data, const std::vector<TrajectoryPoint> & prev_traj_points) const;
   bool isPathGoalChanged(
     const PlannerData & planner_data, const std::vector<TrajectoryPoint> & prev_traj_points) const;

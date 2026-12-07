@@ -19,11 +19,81 @@
 #include "autoware_utils/geometry/geometry.hpp"
 #include "autoware_utils/ros/update_param.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
 namespace autoware::path_optimizer
 {
+namespace
+{
+// Arc lengths are relative to the vehicle projection, not to the first sample of a rolling path.
+struct LocalPolyline
+{
+  std::vector<geometry_msgs::msg::Point> points;
+  std::vector<double> station;
+
+  template<class Points>
+  LocalPolyline(const Points & line, const geometry_msgs::msg::Pose & ego)
+  {
+    points.reserve(line.size());
+    station.reserve(line.size());
+    double ego_station = 0.0;
+    double best = std::numeric_limits<double>::infinity();
+    for (const auto & value : line) {
+      const auto q = autoware_utils::get_point(value);
+      if (points.empty()) {
+        points.push_back(q);
+        station.push_back(0.0);
+        continue;
+      }
+      const auto & a = points.back();
+      const double dx = q.x - a.x, dy = q.y - a.y;
+      const double length = std::hypot(dx, dy);
+      if (length < 1e-6) continue;
+      const double u = std::clamp(
+        ((ego.position.x - a.x) * dx + (ego.position.y - a.y) * dy) / (length * length), 0.0, 1.0);
+      const double distance = std::hypot(ego.position.x-a.x-u*dx, ego.position.y-a.y-u*dy);
+      if (distance < best) {
+        best = distance;
+        ego_station = station.back() + u*length;
+      }
+      points.push_back(q);
+      station.push_back(station.back() + length);
+    }
+    for (auto & relative : station) relative -= ego_station;
+  }
+
+  geometry_msgs::msg::Point at(double s, size_t & i) const
+  {
+    while (i + 2 < points.size() && station[i+1] <= s) ++i;
+    const double u = (s-station[i]) / (station[i+1]-station[i]);
+    auto p = points[i];
+    p.x += u*(points[i+1].x-p.x);
+    p.y += u*(points[i+1].y-p.y);
+    return p;
+  }
+
+  bool matches(const LocalPolyline & other, double horizon, double tolerance) const
+  {
+    if (points.size() < 2 || other.points.size() < 2) return false;
+    // The union of vertices checks every bend in both overlapping polylines, even
+    // if one publisher added or removed sampling points or trimmed its start.
+    double s = std::max(station.front(), other.station.front());
+    const double end = std::min({horizon, station.back(), other.station.back()});
+    if (end <= s) return false;
+    size_t i = 0, j = 0;
+    for (;;) {
+      if (autoware_utils::calc_distance2d(at(s,i), other.at(s,j)) > tolerance) return false;
+      if (s >= end) return true;
+      s = std::min({end, station[i+1], other.station[j+1]});
+    }
+  }
+};
+}  // namespace
+
 ReplanChecker::ReplanChecker(rclcpp::Node * node, const EgoNearestParam & ego_nearest_param)
 : ego_nearest_param_(ego_nearest_param), logger_(node->get_logger().get_child("replan_checker"))
 {
@@ -55,84 +125,47 @@ void ReplanChecker::onParam(const std::vector<rclcpp::Parameter> & parameters)
 
 bool ReplanChecker::isResetRequired(const PlannerData & planner_data) const
 {
-  const auto & p = planner_data;
-
-  const bool reset_required = [&]() {
-    // guard for invalid variables
-    if (!prev_traj_points_ptr_ || !prev_ego_pose_ptr_) {
-      return true;
-    }
-    const auto & prev_traj_points = *prev_traj_points_ptr_;
-
-    // path shape changes
-    if (isPathAroundEgoChanged(planner_data, prev_traj_points)) {
-      RCLCPP_DEBUG(
-        logger_, "Replan with resetting optimization since path shape around ego changed.");
-      return true;
-    }
-
-    // path goal changes
-    if (isPathGoalChanged(planner_data, prev_traj_points)) {
-      RCLCPP_DEBUG(logger_, "Replan with resetting optimization since path goal changed.");
-      return true;
-    }
-
-    // ego pose is lost or new ego pose is designated in simulation
-    const double delta_dist =
-      autoware_utils::calc_distance2d(p.ego_pose, prev_ego_pose_ptr_->position);
-    if (max_ego_moving_dist_ < delta_dist) {
-      RCLCPP_DEBUG(
-        logger_,
-        "Replan with resetting optimization since current ego pose is far from previous ego pose.");
-      return true;
-    }
-
-    return false;
-  }();
-
-  return reset_required;
+  return !last_solved_input_ || !prev_ego_pose_ptr_ ||
+         planner_data.header.frame_id != last_solved_input_->header.frame_id ||
+         autoware_utils::calc_distance2d(planner_data.ego_pose, *prev_ego_pose_ptr_) >
+           max_ego_moving_dist_;
 }
 
 bool ReplanChecker::isReplanRequired(
-  const PlannerData & planner_data, const rclcpp::Time & current_time) const
+  const PlannerData & p, const rclcpp::Time & current_time) const
 {
-  const bool replan_required = [&]() {
-    // guard for invalid variables
-    if (!prev_replanned_time_ptr_ || !prev_traj_points_ptr_) {
-      return true;
-    }
-    const auto & prev_traj_points = *prev_traj_points_ptr_;
-
-    // time elapses
-    const double delta_time_sec = (current_time - *prev_replanned_time_ptr_).seconds();
-    if (max_delta_time_sec_ < delta_time_sec) {
-      return true;
-    }
-
-    // path shape changes
-    if (isPathForwardChanged(planner_data, prev_traj_points)) {
-      RCLCPP_INFO(logger_, "Replan since path forward shape changed.");
-      return true;
-    }
-
-    return false;
-  }();
-
-  return replan_required;
+  if (!prev_replanned_time_ptr_ || !last_solved_input_) return true;
+  const auto & old = *last_solved_input_;
+  const auto elapsed = (current_time - *prev_replanned_time_ptr_).seconds();
+  if (elapsed < 0.0 || (max_delta_time_sec_ > 0.0 && elapsed > max_delta_time_sec_)) {
+    return true;
+  }
+  const LocalPolyline current(p.traj_points, p.ego_pose);
+  const LocalPolyline reference(old.traj_points, p.ego_pose);
+  const auto matches = [&](const LocalPolyline & a, const LocalPolyline & b) {
+    return a.matches(b, max_path_shape_forward_lon_dist_, max_path_shape_forward_lat_dist_);
+  };
+  if (!matches(current, reference) ||
+      !matches(LocalPolyline(p.left_bound, p.ego_pose), LocalPolyline(old.left_bound, p.ego_pose)) ||
+      !matches(LocalPolyline(p.right_bound, p.ego_pose), LocalPolyline(old.right_bound, p.ego_pose))) {
+    return true;
+  }
+  const bool goal_changed =
+    autoware_utils::calc_distance2d(p.traj_points.back(), old.traj_points.back()) > 0.01;
+  // A new endpoint inside the retained corridor must trim the old goal immediately.
+  // A window extending along the same road can keep the overlapping geometry.
+  if (goal_changed && current.station.back() + 0.01 < reference.station.back()) return true;
+  return isPathAroundEgoChanged(p, old.traj_points) ||
+         (goal_changed && current.station.back() <= reference.station.back() &&
+          isPathGoalChanged(p, old.traj_points));
 }
 
 void ReplanChecker::updateData(
-  const PlannerData & planner_data, const bool is_replan_required,
-  const rclcpp::Time & current_time)
+  const PlannerData & p, const bool accepted_new_geometry, const rclcpp::Time & current_time)
 {
-  const auto & p = planner_data;
-
-  // update previous information required in this function
-  prev_traj_points_ptr_ = std::make_shared<std::vector<TrajectoryPoint>>(p.traj_points);
   prev_ego_pose_ptr_ = std::make_shared<geometry_msgs::msg::Pose>(p.ego_pose);
-
-  // update previous information required in this function
-  if (is_replan_required) {
+  if (accepted_new_geometry) {
+    last_solved_input_ = std::make_shared<PlannerData>(p);
     prev_replanned_time_ptr_ = std::make_shared<rclcpp::Time>(current_time);
   }
 }
@@ -160,38 +193,6 @@ bool ReplanChecker::isPathAroundEgoChanged(
   }
 
   return true;
-}
-
-bool ReplanChecker::isPathForwardChanged(
-  const PlannerData & planner_data, const std::vector<TrajectoryPoint> & prev_traj_points) const
-{
-  const auto & p = planner_data;
-
-  // calculate forward point of previous trajectory points
-  const size_t prev_ego_seg_idx =
-    trajectory_utils::findEgoSegmentIndex(prev_traj_points, p.ego_pose, ego_nearest_param_);
-
-  // check if distance is larger than the threshold
-  constexpr double lon_dist_interval = 10.0;
-  for (double lon_dist = lon_dist_interval; lon_dist <= max_path_shape_forward_lon_dist_;
-       lon_dist += lon_dist_interval) {
-    const auto prev_forward_point = autoware::motion_utils::calcLongitudinalOffsetPoint(
-      prev_traj_points, prev_ego_seg_idx, lon_dist);
-    if (!prev_forward_point) {
-      continue;
-    }
-
-    // calculate lateral offset of current trajectory points to prev forward point
-    const auto forward_seg_idx =
-      autoware::motion_utils::findNearestSegmentIndex(p.traj_points, *prev_forward_point);
-    const double forward_lat_offset = autoware::motion_utils::calcLateralOffset(
-      p.traj_points, *prev_forward_point, forward_seg_idx);
-    if (max_path_shape_forward_lat_dist_ < std::abs(forward_lat_offset)) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 bool ReplanChecker::isPathGoalChanged(

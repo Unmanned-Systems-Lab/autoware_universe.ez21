@@ -18,19 +18,17 @@
 #include "autoware/motion_utils/marker/marker_helper.hpp"
 #include "autoware/motion_utils/trajectory/conversion.hpp"
 #include "autoware/path_optimizer/debug_marker.hpp"
-#include "autoware/path_optimizer/utils/lateral_tolerance.hpp"
-
-#include <boost/uuid/detail/sha1.hpp>
-#include <iomanip>
-#include <sstream>
 #include "autoware/path_optimizer/utils/geometry_utils.hpp"
+#include "autoware/path_optimizer/utils/lateral_tolerance.hpp"
 #include "autoware/path_optimizer/utils/trajectory_utils.hpp"
 #include "rclcpp/time.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -158,48 +156,14 @@ PathOptimizer::PathOptimizer(const rclcpp::NodeOptions & node_options)
     this, enable_debug_info_, ego_nearest_param_, vehicle_info_, traj_param_, debug_data_ptr_,
     time_keeper_);
 
-  // A field allowance belongs to the surveyed map. Map switches revert to the strict check.
   rcl_interfaces::msg::ParameterDescriptor descriptor;
   descriptor.read_only = true;
-  lateral_tolerance_m_ = declare_parameter<double>("common.lateral_boundary_tolerance_m", 0.0, descriptor);
-  const auto expected_map = declare_parameter<std::string>(
-    "common.lateral_boundary_tolerance_map_sha1", "", descriptor);
-  if (!std::isfinite(lateral_tolerance_m_) || lateral_tolerance_m_ < 0.0 ||
-      (lateral_tolerance_m_ > 0.0 &&
-       (expected_map.size() != 40 || expected_map.find_first_not_of("0123456789abcdef") != std::string::npos))) {
-    throw std::invalid_argument("A lateral tolerance requires a finite nonnegative value and a surveyed map digest");
+  lateral_tolerance_m_ =
+    declare_parameter<double>("common.lateral_boundary_tolerance_m", 0.5, descriptor);
+  if (!std::isfinite(lateral_tolerance_m_) || lateral_tolerance_m_ < 0.0) {
+    throw std::invalid_argument("Lateral boundary tolerance must be finite and nonnegative");
   }
-  if (lateral_tolerance_m_ > 0.0) {
-    // Both subscriptions run in the node's mutually exclusive default callback group.
-    const auto update_margin = [this, expected_map]() {
-      const bool configured_map = !loaded_map_sha1_.empty() && loaded_map_sha1_ == expected_map;
-      const bool verified_map = !loaded_map_sha1_.empty() && loaded_map_sha1_ == verified_map_sha1_;
-      effective_lateral_tolerance_m_ = configured_map ? lateral_tolerance_m_ :
-        (verified_map ? std::min(0.50, lateral_tolerance_m_) : 0.0);
-      RCLCPP_INFO(get_logger(), "Lateral boundary tolerance on this map: %.3f m",
-                  effective_lateral_tolerance_m_);
-    };
-    verified_map_sub_ = create_subscription<std_msgs::msg::String>(
-      "/planning/scenario_planning/lane_driving/motion_planning/c_car_freespace_bypass/verified_map_sha1",
-      rclcpp::QoS(1).transient_local(),
-      [this, update_margin](std_msgs::msg::String::ConstSharedPtr msg) {
-        verified_map_sha1_ = msg->data;
-        update_margin();
-      });
-    tolerance_map_sub_ = create_subscription<autoware_map_msgs::msg::LaneletMapBin>(
-      "/map/vector_map", rclcpp::QoS(1).transient_local(),
-      [this, update_margin](autoware_map_msgs::msg::LaneletMapBin::ConstSharedPtr msg) {
-        boost::uuids::detail::sha1 hash;
-        hash.process_bytes(msg->data.data(), msg->data.size());
-        boost::uuids::detail::sha1::digest_type digest;
-        hash.get_digest(digest);
-        std::ostringstream value;
-        value << std::hex << std::setfill('0');
-        for (const auto word : digest) value << std::setw(8) << word;
-        loaded_map_sha1_ = msg->data.empty() ? std::string{} : value.str();
-        update_margin();
-      });
-  }
+  RCLCPP_INFO(get_logger(), "Lateral boundary tolerance: %.3f m", lateral_tolerance_m_);
 
   // reset planners
   // NOTE: This function must be called after core algorithms (e.g. mpt_optimizer_) have been
@@ -269,6 +233,7 @@ void PathOptimizer::initializePlanning()
   mpt_optimizer_ptr_->initialize(enable_debug_info_, traj_param_);
 
   resetPreviousData();
+  last_solve_succeeded_.reset();
 }
 
 void PathOptimizer::resetPreviousData()
@@ -298,6 +263,8 @@ void PathOptimizer::onPath(const Path::ConstSharedPtr path_ptr)
   // TODO(murooka): support backward path
   const auto is_driving_forward = driving_direction_checker_.isDrivingForward(path_ptr->points);
   if (!is_driving_forward) {
+    resetPreviousData();
+    last_solve_succeeded_.reset();
     RCLCPP_WARN_THROTTLE(
       get_logger(), *get_clock(), 5000,
       "Backward path is NOT supported. Just converting path to trajectory");
@@ -321,6 +288,11 @@ void PathOptimizer::onPath(const Path::ConstSharedPtr path_ptr)
 
   // 4. set zero velocity after stop point
   setZeroVelocityAfterStopPoint(full_traj_points);
+  if (!last_solve_succeeded_.value_or(true)) {
+    for (auto & point : full_traj_points) {
+      point.longitudinal_velocity_mps = 0.0;
+    }
+  }
 
   // 5. publish debug data
   publishDebugData(planner_data.header);
@@ -406,47 +378,40 @@ std::vector<TrajectoryPoint> PathOptimizer::optimizeTrajectory(const PlannerData
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
   is_optimization_failed_ = false;
   const auto & p = planner_data;
+  if (enable_reset_prev_optimization_ || replan_checker_ptr_->isResetRequired(p)) {
+    resetPreviousData();
+    last_solve_succeeded_.reset();
+  }
+  if (enable_skip_optimization_) return p.traj_points;
 
-  // 1. check if replan (= optimization) is required
-  const bool is_replan_required = [&]() {
-    const bool reset_prev_optimization = replan_checker_ptr_->isResetRequired(planner_data);
-    if (enable_reset_prev_optimization_ || reset_prev_optimization) {
-      // NOTE: always replan when resetting previous optimization
-      resetPreviousData();
-      return true;
-    }
-    // check replan when not resetting previous optimization
-    return replan_checker_ptr_->isReplanRequired(planner_data, now());
-  }();
-  replan_checker_ptr_->updateData(planner_data, is_replan_required, now());
-  if (!is_replan_required) {
-    return getPrevOptimizedTrajectory(p.traj_points);
+  // A manually repositioned vehicle must acquire a new departure curve. A failed
+  // geometric match never promotes the unoptimized input to a driveable trajectory.
+  if (!mpt_optimizer_ptr_->canTrackPrevious(p.ego_pose)) {
+    resetPreviousData();
+    last_solve_succeeded_.reset();
   }
 
-  if (enable_skip_optimization_) {
-    return p.traj_points;
+  auto geometry = mpt_optimizer_ptr_->getPrevOptimizedTrajectoryPoints();
+  // Replenish a rolling horizon before its unoptimized tail is close to the car.
+  // If the input ends at the goal, the full path can be retained all the way to it.
+  const auto remaining = [&](const auto & points) {
+    return autoware::motion_utils::calcSignedArcLength(
+      points, p.ego_pose.position, points.size() - 1);
+  };
+  const double required = std::min(remaining(p.traj_points), 0.5 * mpt_optimizer_ptr_->getTrajectoryLength());
+  const bool short_horizon = geometry &&
+    remaining(*geometry) + mpt_optimizer_ptr_->getDeltaArcLength() < required;
+  const bool solve = !geometry || short_horizon || !last_solve_succeeded_.value_or(false) ||
+                     replan_checker_ptr_->isReplanRequired(p, now());
+  if (solve) {
+    const auto result = mpt_optimizer_ptr_->optimizeTrajectory(p);
+    last_solve_succeeded_ = result.has_value();
+    if (result) geometry = result;
+    conditional_timer_->update(!result);
+    is_optimization_failed_ = !result && conditional_timer_->getElapsedTime().count() > 3.0;
   }
-
-  // 2. make trajectory kinematically-feasible and collision-free (= inside the drivable area)
-  //    with model predictive trajectory
-  const auto mpt_traj = mpt_optimizer_ptr_->optimizeTrajectory(planner_data);
-
-  const double elapsed_time = conditional_timer_->getElapsedTime().count();
-  const bool elapsed_time_over_three_seconds = (elapsed_time > 3.0);
-
-  auto optimized_traj_points = [&]() {
-    if (mpt_traj) {
-      return *mpt_traj;
-    }
-    if (elapsed_time_over_three_seconds) {
-      return p.traj_points;
-    }
-    return getPrevOptimizedTrajectory(p.traj_points);
-  }();
-
-  const bool optimized_traj_failed = !static_cast<bool>(mpt_traj);
-  conditional_timer_->update(optimized_traj_failed);
-  is_optimization_failed_ = optimized_traj_failed && elapsed_time_over_three_seconds;
+  replan_checker_ptr_->updateData(p, solve && last_solve_succeeded_.value_or(false), now());
+  auto optimized_traj_points = geometry.value_or(p.traj_points);
 
   // 3. update velocity
   //    NOTE: When optimization failed or is skipped, velocity in trajectory points must
@@ -454,16 +419,6 @@ std::vector<TrajectoryPoint> PathOptimizer::optimizeTrajectory(const PlannerData
   applyInputVelocity(optimized_traj_points, p.traj_points, planner_data.ego_pose);
 
   return optimized_traj_points;
-}
-
-std::vector<TrajectoryPoint> PathOptimizer::getPrevOptimizedTrajectory(
-  const std::vector<TrajectoryPoint> & traj_points) const
-{
-  const auto prev_optimized_traj_points = mpt_optimizer_ptr_->getPrevOptimizedTrajectoryPoints();
-  if (prev_optimized_traj_points) {
-    return *prev_optimized_traj_points;
-  }
-  return traj_points;
 }
 
 void PathOptimizer::applyInputVelocity(
@@ -599,8 +554,15 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
 
   // 3. assign zero velocity to the first point being outside the drivable area
   const auto allowed = geometry_utils::makeLateralToleranceArea(
-    planner_data.left_bound, planner_data.right_bound, effective_lateral_tolerance_m_);
+    planner_data.left_bound, planner_data.right_bound, lateral_tolerance_m_);
   const auto first_outside_idx = [&]() -> std::optional<size_t> {
+    if (
+      geometry_utils::isOutsideDrivableAreaFromRectangleFootprint(
+        planner_data.ego_pose, planner_data.left_bound, planner_data.right_bound, vehicle_info_,
+        use_footprint_polygon_for_outside_drivable_area_check_) &&
+      !(allowed && allowed->covers(planner_data.ego_pose, vehicle_info_))) {
+      return ego_idx;
+    }
     for (size_t i = ego_idx; i < static_cast<size_t>(end_idx); ++i) {
       const auto & traj_point = optimized_traj_points.at(i);
 

@@ -14,6 +14,7 @@
 
 #include "autoware/external_velocity_limit_selector/external_velocity_limit_selector_node.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -27,10 +28,11 @@ namespace
 {
 VelocityLimit getHardestLimit(
   const VelocityLimitTable & velocity_limits,
-  const ::external_velocity_limit_selector::Params & node_param)
+  const ::external_velocity_limit_selector::Params & node_param,
+  const double ceiling)
 {
   VelocityLimit hardest_limit{};
-  hardest_limit.max_velocity = node_param.max_vel;
+  hardest_limit.max_velocity = ceiling;
 
   VelocityLimitConstraints normal_constraints{};
   normal_constraints.max_acceleration = node_param.normal.max_acc;
@@ -38,7 +40,8 @@ VelocityLimit getHardestLimit(
   normal_constraints.min_jerk = node_param.normal.min_jerk;
   normal_constraints.max_jerk = node_param.normal.max_jerk;
 
-  double hardest_max_velocity = node_param.max_vel;
+  // Compare in the message representation, including 100 km/h rounded to float32.
+  double hardest_max_velocity = hardest_limit.max_velocity;
   double hardest_max_jerk = 0.0;
   double hardest_max_acceleration = 0.0;
   std::string hardest_max_acceleration_key;
@@ -51,7 +54,8 @@ VelocityLimit getHardestLimit(
       std::isfinite(limit.second.max_velocity) ? limit.second.max_velocity : node_param.max_vel;
 
     // find hardest max velocity
-    if (max_velocity < hardest_max_velocity) {
+    if (max_velocity < hardest_max_velocity ||
+        (max_velocity == hardest_max_velocity && hardest_limit.sender.empty())) {
       hardest_limit.stamp = limit.second.stamp;
       hardest_limit.sender = limit.first;
       hardest_limit.max_velocity = max_velocity;
@@ -118,6 +122,21 @@ ExternalVelocityLimitSelectorNode::ExternalVelocityLimitSelectorNode(
 : Node("external_velocity_limit_selector", node_options)
 {
   using std::placeholders::_1;
+  const auto operator_sender = declare_parameter<std::string>("operator_velocity_limit_sender", "");
+  declare_parameter<double>("operator_max_velocity_kph", 0.0);
+  const auto operator_pub = create_publisher<VelocityLimit>(
+    "~/operator_velocity_limit", rclcpp::QoS{1}.transient_local());
+  const auto publish_operator = [this, operator_pub, operator_sender]() {
+    VelocityLimit state{};
+    const auto it = velocity_limit_table_.find(operator_sender);
+    if (!operator_sender.empty() && it != velocity_limit_table_.end() &&
+        std::isfinite(it->second.max_velocity) && it->second.max_velocity >= 0.0) {
+      state = it->second;
+    }
+    state.stamp = now();
+    operator_pub->publish(state);
+  };
+  publish_operator();
   // Input
   sub_external_velocity_limit_from_api_ = this->create_subscription<VelocityLimit>(
     "input/velocity_limit_from_api", rclcpp::QoS{1}.transient_local(),
@@ -125,15 +144,22 @@ ExternalVelocityLimitSelectorNode::ExternalVelocityLimitSelectorNode(
 
   sub_external_velocity_limit_from_internal_ = this->create_subscription<VelocityLimit>(
     "input/velocity_limit_from_internal", rclcpp::QoS{10}.transient_local(),
-    std::bind(&ExternalVelocityLimitSelectorNode::onVelocityLimitFromInternal, this, _1));
+    [this, operator_sender, publish_operator](VelocityLimit::ConstSharedPtr msg) {
+      onVelocityLimitFromInternal(msg);
+      if (msg->sender == operator_sender) publish_operator();
+    });
 
   sub_velocity_limit_clear_command_ = this->create_subscription<VelocityLimitClearCommand>(
     "input/velocity_limit_clear_command_from_internal", rclcpp::QoS{10}.transient_local(),
-    std::bind(&ExternalVelocityLimitSelectorNode::onVelocityLimitClearCommand, this, _1));
+    [this, operator_sender, publish_operator](VelocityLimitClearCommand::ConstSharedPtr msg) {
+      onVelocityLimitClearCommand(msg);
+      if (msg->command && msg->sender == operator_sender) publish_operator();
+    });
 
   // Output
   pub_external_velocity_limit_ =
-    this->create_publisher<VelocityLimit>("output/external_velocity_limit", 1);
+    this->create_publisher<VelocityLimit>(
+      "output/external_velocity_limit", rclcpp::QoS{1}.transient_local());
 
   pub_debug_string_ = this->create_publisher<StringStamped>("output/debug", 1);
 
@@ -254,7 +280,15 @@ void ExternalVelocityLimitSelectorNode::updateVelocityLimit()
     return;
   }
 
-  hardest_limit_ = getHardestLimit(velocity_limit_table_, param);
+  double ceiling = param.max_vel;
+  const auto sender = get_parameter("operator_velocity_limit_sender").as_string();
+  const auto request = velocity_limit_table_.find(sender);
+  if (!sender.empty() && request != velocity_limit_table_.end() &&
+      std::isfinite(request->second.max_velocity) && request->second.max_velocity >= 0.0) {
+    const double operator_ceiling = get_parameter("operator_max_velocity_kph").as_double();
+    ceiling = std::max(ceiling, std::clamp(operator_ceiling, 0.0, 100.0) / 3.6);
+  }
+  hardest_limit_ = getHardestLimit(velocity_limit_table_, param, ceiling);
 }
 }  // namespace autoware::external_velocity_limit_selector
 

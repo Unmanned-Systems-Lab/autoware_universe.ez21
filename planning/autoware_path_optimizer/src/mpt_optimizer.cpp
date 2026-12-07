@@ -482,7 +482,8 @@ std::optional<std::vector<TrajectoryPoint>> MPTOptimizer::optimizeTrajectory(
   const auto & traj_points = p.traj_points;
 
   // 1. calculate reference points
-  auto ref_points = calcReferencePoints(planner_data, traj_points);
+  std::optional<Join> join;
+  auto ref_points = calcReferencePoints(planner_data, traj_points, join);
   if (ref_points.size() < 2) {
     RCLCPP_INFO_EXPRESSION(
       logger_, enable_debug_info_, "return std::nullopt since ref_points size is less than 2.");
@@ -516,6 +517,19 @@ std::optional<std::vector<TrajectoryPoint>> MPTOptimizer::optimizeTrajectory(
     return std::nullopt;
   }
 
+  if (join) {
+    // Keep the old polyline up to the cross-section whose position and tangent were
+    // imposed on the new solve. Do not resample or replace the tracked prefix here.
+    const auto & prev = *prev_optimized_traj_points_ptr_;
+    const auto & anchor = mpt_traj_points->at(join->reference_index).pose.position;
+    auto cut = prev.begin() + join->previous_segment + 1;
+    if (autoware_utils::calc_distance2d((cut - 1)->pose.position, anchor) < 0.01) --cut;
+    mpt_traj_points->erase(mpt_traj_points->begin(), mpt_traj_points->begin() + join->reference_index);
+    mpt_traj_points->insert(mpt_traj_points->begin(), prev.begin(), cut);
+    const auto idx = trajectory_utils::findEgoSegmentIndex(*mpt_traj_points, p.ego_pose, ego_nearest_param_);
+    *mpt_traj_points = autoware::motion_utils::cropBackwardPoints(
+      *mpt_traj_points, p.ego_pose.position, idx, traj_param_.output_backward_traj_length);
+  }
   // 8. publish trajectories for debug
   publishDebugTrajectories(p.header, ref_points, *mpt_traj_points);
 
@@ -536,7 +550,8 @@ std::optional<std::vector<TrajectoryPoint>> MPTOptimizer::getPrevOptimizedTrajec
 }
 
 std::vector<ReferencePoint> MPTOptimizer::calcReferencePoints(
-  const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points) const
+  const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points,
+  std::optional<Join> & join) const
 {
   autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
 
@@ -585,7 +600,7 @@ std::vector<ReferencePoint> MPTOptimizer::calcReferencePoints(
   // 5. update fixed points, and resample
   // NOTE: This must be after backward cropping.
   //       New start point may be added and resampled. Spline calculation is required.
-  updateFixedPoint(ref_points);
+  if (!anchorToTrackingPath(ref_points, p, join)) return {};
   ref_points = trajectory_utils::sanitizePoints(ref_points);
   ref_points_spline = autoware::interpolation::SplineInterpolationPoints2d(ref_points);
 
@@ -631,50 +646,72 @@ void MPTOptimizer::updateCurvature(
   }
 }
 
-void MPTOptimizer::updateFixedPoint(std::vector<ReferencePoint> & ref_points) const
+bool MPTOptimizer::canTrackPrevious(const geometry_msgs::msg::Pose & ego) const
 {
-  autoware_utils::ScopedTimeTrack st(__func__, *time_keeper_);
+  if (!prev_optimized_traj_points_ptr_) return false;
+  const auto & prev = *prev_optimized_traj_points_ptr_;
+  const auto seg = autoware::motion_utils::findNearestSegmentIndex(
+    prev, ego, ego_nearest_param_.dist_threshold, ego_nearest_param_.yaw_threshold);
+  if (!seg) return false;
+  const auto & a = prev[*seg].pose.position;
+  const auto & b = prev[*seg + 1].pose.position;
+  const double dx = b.x - a.x, dy = b.y - a.y;
+  const double len2 = dx * dx + dy * dy;
+  if (len2 < 1.0e-10) return false;
+  const double u = std::clamp(((ego.position.x-a.x)*dx + (ego.position.y-a.y)*dy)/len2, 0.0, 1.0);
+  // Beyond the field validator's lateral jump limit the old path cannot be assumed tracked.
+  return std::hypot(ego.position.x-a.x-u*dx, ego.position.y-a.y-u*dy) <= 0.50;
+}
 
-  if (!prev_ref_points_ptr_) {
-    // no fixed point
-    return;
+bool MPTOptimizer::anchorToTrackingPath(
+  std::vector<ReferencePoint> & refs, const PlannerData & p, std::optional<Join> & join) const
+{
+  size_t i = trajectory_utils::findEgoIndex(refs, p.ego_pose, ego_nearest_param_);
+  auto target = p.ego_pose;
+  if (prev_optimized_traj_points_ptr_) {
+    // Leave about one wheelbase unchanged in front of the rear axle before the join.
+    // Near a short goal keep the joining station at ego so the new terminal pose is honored.
+    const size_t ahead = static_cast<size_t>(std::ceil(vehicle_info_.wheel_base_m / mpt_param_.delta_arc_length));
+    if (i + ahead + 1 < refs.size()) i += ahead;
+    const auto & ref = refs.at(i);
+    const double yaw = ref.getYaw(), c = std::cos(yaw), s = std::sin(yaw);
+    const auto & prev = *prev_optimized_traj_points_ptr_;
+    const auto near = autoware::motion_utils::findNearestSegmentIndex(
+      prev, ref.pose, ego_nearest_param_.dist_threshold, ego_nearest_param_.yaw_threshold);
+    if (!near) return false;
+    // Intersect an actual old segment with the normal through the new reference station.
+    // Searching nearby segments also handles projections just either side of a vertex.
+    const size_t first = *near > 1 ? *near - 2 : 0;
+    const size_t last = std::min(*near + 2, prev.size() - 2);
+    for (size_t j = first; j <= last; ++j) {
+      const auto & a = prev[j].pose.position;
+      const auto & b = prev[j + 1].pose.position;
+      const double dx = b.x - a.x, dy = b.y - a.y;
+      const double span = c * dx + s * dy;
+      if (span <= 1e-6) continue;
+      const double u = ((ref.pose.position.x-a.x)*c + (ref.pose.position.y-a.y)*s) / span;
+      if (u < -1e-6 || u > 1.0 + 1e-6) continue;
+      target.position.x = a.x + u*dx;
+      target.position.y = a.y + u*dy;
+      target.orientation = autoware_utils::create_quaternion_from_yaw(std::atan2(dy, dx));
+      join = Join{j, i};
+      break;
+    }
+    if (!join) return false;
   }
-
-  // replace the front pose and curvature with previous reference points
-  const auto idx = trajectory_utils::updateFrontPointForFix(
-    ref_points, *prev_ref_points_ptr_, mpt_param_.delta_arc_length, ego_nearest_param_);
-
-  // NOTE: memorize front point to be fixed before resampling
-  const auto front_point = ref_points.front();
-
-  if (idx && *idx != 0) {
-    // In order to fix the front "orientation" defined by two front points, insert the previous
-    // fixed point.
-    ref_points.insert(ref_points.begin(), prev_ref_points_ptr_->at(static_cast<int>(*idx) - 1));
-
-    // resample to make ref_points' interval constant.
-    // NOTE: Only pose, velocity and curvature will be interpolated.
-    ref_points = trajectory_utils::resampleReferencePoints(ref_points, mpt_param_.delta_arc_length);
-
-    // update pose which is previous one, and fixed kinematic state
-    // NOTE: There may be a lateral error between the previous and input points.
-    //       Therefore, the pose for fix should not be resampled.
-    const auto & prev_ref_front_point = prev_ref_points_ptr_->at(*idx);
-    const auto & prev_ref_prev_front_point = prev_ref_points_ptr_->at(static_cast<int>(*idx) - 1);
-
-    ref_points.front().pose = prev_ref_prev_front_point.pose;
-    ref_points.front().fixed_kinematic_state = prev_ref_prev_front_point.optimized_kinematic_state;
-    ref_points.at(1).pose = prev_ref_front_point.pose;
-    ref_points.at(1).fixed_kinematic_state = prev_ref_front_point.optimized_kinematic_state;
-  } else {
-    // resample to make ref_points' interval constant.
-    // NOTE: Only pose, velocity and curvature will be interpolated.
-    ref_points = trajectory_utils::resampleReferencePoints(ref_points, mpt_param_.delta_arc_length);
-
-    ref_points.front().pose = front_point.pose;
-    ref_points.front().curvature = front_point.curvature;
-    ref_points.front().fixed_kinematic_state = front_point.optimized_kinematic_state;
+  auto & ref = refs.at(i);
+  const double yaw = ref.getYaw();
+  const double dyaw = autoware_utils::normalize_radian(tf2::getYaw(target.orientation) - yaw);
+  if (std::abs(dyaw) > ego_nearest_param_.yaw_threshold || std::cos(dyaw) <= 1e-3 ||
+      autoware_utils::calc_distance2d(ref.pose, target) > ego_nearest_param_.dist_threshold) {
+    return false;
   }
+  const double dx = target.position.x - ref.pose.position.x;
+  const double dy = target.position.y - ref.pose.position.y;
+  const double along = dx * std::cos(yaw) + dy * std::sin(yaw);
+  const double lateral = -dx * std::sin(yaw) + dy * std::cos(yaw);
+  ref.fixed_kinematic_state = KinematicState{lateral - along * std::tan(dyaw), dyaw};
+  return true;
 }
 
 void MPTOptimizer::updateDeltaArcLength(std::vector<ReferencePoint> & ref_points) const
@@ -1070,7 +1107,7 @@ void MPTOptimizer::avoidSuddenSteering(
 
   const double max_bound_fixing_length = ego_vel * mpt_param_.max_bound_fixing_time;
   const int max_bound_fixing_idx =
-    std::floor(max_bound_fixing_length / mpt_param_.delta_arc_length);
+    std::floor(std::max(0.0, max_bound_fixing_length) / mpt_param_.delta_arc_length);
 
   const size_t ego_idx = trajectory_utils::findEgoIndex(ref_points, ego_pose, ego_nearest_param_);
   const size_t max_fixed_bound_idx =

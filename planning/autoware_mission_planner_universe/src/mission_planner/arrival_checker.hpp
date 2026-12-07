@@ -15,12 +15,14 @@
 #ifndef MISSION_PLANNER__ARRIVAL_CHECKER_HPP_
 #define MISSION_PLANNER__ARRIVAL_CHECKER_HPP_
 
-#include <autoware/motion_utils/vehicle/vehicle_state_checker.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <autoware_planning_msgs/msg/pose_with_uuid_stamped.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+
+#include <optional>
 
 namespace autoware::mission_planner_universe
 {
@@ -33,17 +35,21 @@ public:
   explicit ArrivalChecker(rclcpp::Node * node);
   void set_goal();
   void set_goal(const PoseWithUuidStamped & goal);
+  void update_odometry(const nav_msgs::msg::Odometry & odometry);
   bool is_arrived(const PoseStamped & pose) const;
 
 private:
   double angle_;
   double duration_;
+  double stopped_speed_mps_;
   double arrival_check_lateral_distance_;
   double arrival_check_longitudinal_undershoot_distance_;
   double arrival_check_longitudinal_overshoot_distance_;
   std::optional<PoseWithUuidStamped> goal_with_uuid_;
   rclcpp::Subscription<PoseWithUuidStamped>::SharedPtr sub_goal_;
-  autoware::motion_utils::VehicleStopChecker vehicle_stop_checker_;
+  rclcpp::Clock::SharedPtr clock_;
+  std::optional<rclcpp::Time> latest_odometry_stamp_;
+  std::optional<rclcpp::Time> stopped_since_;
 };
 
 }  // namespace autoware::mission_planner_universe

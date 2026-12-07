@@ -19,6 +19,7 @@
 #include "autoware_utils/ros/update_param.hpp"
 #include "rclcpp/rclcpp.hpp"
 
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -40,6 +41,9 @@ struct PlannerData
   // ego
   geometry_msgs::msg::Pose ego_pose;
   double ego_vel{};
+
+  // Allow the measured INS velocity to fluctuate around zero at a stop.
+  bool isStopped() const { return std::abs(ego_vel) < 0.1; }
 };
 
 struct DebugData

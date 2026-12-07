@@ -22,6 +22,8 @@
 #include <autoware_internal_debug_msgs/msg/string_stamped.hpp>
 #include <tier4_planning_msgs/msg/path_change_module_id.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -316,12 +318,41 @@ bool BehaviorPathPlannerNode::isDataReady()
   return true;
 }
 
+void BehaviorPathPlannerNode::updateOperatorRoadSpeeds(const bool map_changed)
+{
+  constexpr double fallback = 5.0 / 3.6;
+  constexpr double maximum = 100.0 / 3.6;
+  const auto previous = operator_reference_mps_;
+  const auto previously_confirmed = operator_reference_confirmed_;
+  const auto limit = operator_limit_subscriber_.take_data();
+  if (limit || operator_reference_confirmed_) {
+    const bool unique_source = count_publishers(operator_limit_topic_) == 1;
+    if (unique_source && limit && limit->sender == "c_car_web_ui" &&
+        std::isfinite(limit->max_velocity) && limit->max_velocity >= 0.0F &&
+        limit->max_velocity <= static_cast<float>(maximum)) {
+      operator_reference_mps_ = std::min(maximum, static_cast<double>(limit->max_velocity));
+      operator_reference_confirmed_ = true;
+    } else if (!unique_source || limit) {
+      // A lost selector or an empty operator command may tighten, never loosen, a known limit.
+      operator_reference_mps_ = std::min(previous, fallback);
+      operator_reference_confirmed_ = false;
+    }
+  }
+  if (map_ptr_ && map_ptr_->name_map == "c_car_ui_generated" &&
+      (map_changed || previous != operator_reference_mps_ ||
+       previously_confirmed != operator_reference_confirmed_)) {
+    planner_data_->route_handler->setOperatorRoadReferenceSpeed(
+      operator_reference_mps_, operator_reference_confirmed_);
+  }
+}
+
 void BehaviorPathPlannerNode::run()
 {
   const auto stamp = this->now();
 
   const bool had_map = static_cast<bool>(map_ptr_);
   takeData();
+  const bool map_changed = has_received_map_;
 
   if (has_received_map_) {
     has_received_map_ = false;
@@ -347,6 +378,10 @@ void BehaviorPathPlannerNode::run()
       }
     }
     planner_data_->route_handler->setMap(*map_ptr_);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_pd_);
+    updateOperatorRoadSpeeds(map_changed);
   }
 
   if (!isDataReady()) {
