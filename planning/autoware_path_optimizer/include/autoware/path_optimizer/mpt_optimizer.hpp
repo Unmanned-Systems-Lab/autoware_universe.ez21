@@ -188,6 +188,7 @@ public:
   void onParam(const std::vector<rclcpp::Parameter> & parameters);
 
   double getTrajectoryLength() const;
+  double forwardHorizon() const { return forward_horizon_m_; }
   double getDeltaArcLength() const;
   int getNumberOfPoints() const;
 
@@ -343,14 +344,8 @@ private:
 
   void updateVehicleCircles();
 
-  struct Join
-  {
-    size_t previous_segment;
-    size_t reference_index;
-  };
   std::vector<ReferencePoint> calcReferencePoints(
-    const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points,
-    std::optional<Join> & join) const;
+    const PlannerData & planner_data, const std::vector<TrajectoryPoint> & smoothed_points) const;
   void updateCurvature(
     std::vector<ReferencePoint> & ref_points,
     const autoware::interpolation::SplineInterpolationPoints2d & ref_points_spline) const;
@@ -371,9 +366,7 @@ private:
   void updateVehicleBounds(
     std::vector<ReferencePoint> & ref_points,
     const autoware::interpolation::SplineInterpolationPoints2d & ref_points_spline) const;
-  bool anchorToTrackingPath(
-    std::vector<ReferencePoint> & ref_points, const PlannerData & data,
-    std::optional<Join> & join) const;
+  void updateFixedPoint(std::vector<ReferencePoint> & ref_points) const;
   void updateDeltaArcLength(std::vector<ReferencePoint> & ref_points) const;
   void updateExtraPoints(std::vector<ReferencePoint> & ref_points) const;
 
@@ -415,6 +408,7 @@ private:
 
   size_t getNumberOfSlackVariables() const;
   std::optional<double> calcNormalizedAvoidanceCost(const ReferencePoint & ref_point) const;
+  double forward_horizon_m_{0.0};
 };
 }  // namespace autoware::path_optimizer
 #endif  // AUTOWARE__PATH_OPTIMIZER__MPT_OPTIMIZER_HPP_

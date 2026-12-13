@@ -22,13 +22,17 @@
 #include "autoware/mpc_lateral_controller/vehicle_model/vehicle_model_bicycle_kinematics_no_delay.hpp"
 #include "autoware_vehicle_info_utils/vehicle_info_utils.hpp"
 #include "tf2_ros/create_timer_ros.h"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
+#include "vehicle_model/forward_steering_response.hpp"
 
 #include <tf2/utils.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,7 +78,17 @@ MpcLateralController::MpcLateralController(
   const auto vehicle_info = autoware::vehicle_info_utils::VehicleInfoUtils(node).getVehicleInfo();
   const double wheelbase = vehicle_info.wheel_base_m;
   constexpr double deg2rad = static_cast<double>(M_PI) / 180.0;
-  m_mpc->m_steer_lim = vehicle_info.max_steer_angle_rad;
+  rcl_interfaces::msg::ParameterDescriptor limit_descriptor;
+  limit_descriptor.description = "Maximum absolute MPC steering command [rad]";
+  limit_descriptor.read_only = true;
+  const double command_limit = node.declare_parameter<double>(
+    "mpc_steering_command_limit_rad", vehicle_info.max_steer_angle_rad, limit_descriptor);
+  if (!std::isfinite(command_limit) || command_limit <= 0.0 ||
+      command_limit > vehicle_info.max_steer_angle_rad) {
+    throw std::invalid_argument(
+      "mpc_steering_command_limit_rad must be finite, positive and within max_steer_angle");
+  }
+  m_mpc->m_steer_lim = command_limit;
 
   // steer rate limit depending on curvature
   const auto steer_rate_lim_dps_list_by_curvature =
@@ -169,6 +183,20 @@ std::shared_ptr<VehicleModelInterface> MpcLateralController::createVehicleModel(
   std::shared_ptr<VehicleModelInterface> vehicle_model_ptr;
 
   const std::string vehicle_model_type = node.declare_parameter<std::string>("vehicle_model_type");
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.description = "Forward kinematic curvature multiplier on tan(reported steering)";
+  descriptor.read_only = true;
+  const double gain =
+    node.declare_parameter<double>("mpc_forward_steering_tangent_gain", 1.0, descriptor);
+  if (!std::isfinite(gain) || gain <= 0.0 || gain > 1.0 || !std::isfinite(wheelbase / gain)) {
+    throw std::invalid_argument("mpc_forward_steering_tangent_gain must be finite in (0, 1]");
+  }
+  if (gain != 1.0) {
+    if (vehicle_model_type != "kinematics") {
+      throw std::invalid_argument("mpc_forward_steering_tangent_gain requires the kinematics model");
+    }
+    return std::make_shared<ForwardSteeringResponseModel>(wheelbase, steer_lim, steer_tau, gain);
+  }
 
   if (vehicle_model_type == "kinematics") {
     vehicle_model_ptr = std::make_shared<KinematicsBicycleModel>(wheelbase, steer_lim, steer_tau);
@@ -296,10 +324,15 @@ trajectory_follower::LateralOutput MpcLateralController::run(
   }
 
   if (enable_auto_steering_offset_removal_) {
+    // The estimator compares steering in reported angular units with atan2(L * yaw_rate, vx).
+    auto twist_for_offset = m_current_kinematic_state.twist.twist;
+    twist_for_offset.angular.z /= m_mpc->getSteeringResponseGain(twist_for_offset.linear.x);
     steering_offset_->updateOffset(
-      m_current_kinematic_state.twist.twist,
+      twist_for_offset,
       input_data.current_steering.steering_tire_angle);  // use unbiased steering
-    ctrl_cmd.steering_tire_angle += steering_offset_->getOffset();
+    const float limit = static_cast<float>(m_mpc->m_steer_lim);
+    ctrl_cmd.steering_tire_angle = std::clamp(
+      static_cast<float>(ctrl_cmd.steering_tire_angle + steering_offset_->getOffset()), -limit, limit);
   }
 
   publishPredictedTraj(predicted_traj);
@@ -426,7 +459,8 @@ Lateral MpcLateralController::getStopControlCommand() const
 Lateral MpcLateralController::getInitialControlCommand() const
 {
   Lateral cmd;
-  cmd.steering_tire_angle = m_current_steering.steering_tire_angle;
+  const float limit = static_cast<float>(m_mpc->m_steer_lim);
+  cmd.steering_tire_angle = std::clamp(m_current_steering.steering_tire_angle, -limit, limit);
   cmd.steering_tire_rotation_rate = 0.0;
   return cmd;
 }

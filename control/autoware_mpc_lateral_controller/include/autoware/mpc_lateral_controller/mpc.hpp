@@ -518,6 +518,9 @@ public:
    */
   inline bool hasVehicleModel() const { return m_vehicle_model_ptr != nullptr; }
 
+  /// Tangent gain applied to reported steering for the current reference direction and velocity.
+  double getSteeringResponseGain(double velocity) const;
+
   /**
    * @brief Check if the MPC has a QP solver set.
    * @return True if the QP solver is set, false otherwise.

@@ -189,6 +189,12 @@
             "common": {
               "type": "object",
               "properties": {
+                "forward_horizon_m": {
+                  "type": "number",
+                  "minimum": 0,
+                  "default": 0.0,
+                  "description": "Forward reference length in meters. Zero selects the point-count horizon."
+                },
                 "num_points": {
                   "type": "integer",
                   "description": "Number of points for optimization.",

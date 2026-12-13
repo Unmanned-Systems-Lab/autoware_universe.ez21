@@ -19,6 +19,7 @@
 #include "autoware/mpc_lateral_controller/mpc_utils.hpp"
 #include "autoware_utils/math/unit_conversion.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "vehicle_model/forward_steering_response.hpp"
 
 #include <fmt/format.h>
 
@@ -95,7 +96,8 @@ ResultWithReason MPC::calculateMPC(
 
   // apply filters for the input limitation and low pass filter
   const double u_saturated = std::clamp(Uex(0), -m_steer_lim, m_steer_lim);
-  const double u_filtered = m_lpf_steering_cmd.filter(u_saturated);
+  // A transient in the second-order filter may overshoot the optimizer's bound.
+  const double u_filtered = std::clamp(m_lpf_steering_cmd.filter(u_saturated), -m_steer_lim, m_steer_lim);
 
   // set control command
   ctrl_cmd.steering_tire_angle = static_cast<float>(u_filtered);
@@ -148,6 +150,11 @@ ResultWithReason MPC::calculateMPC(
   return ResultWithReason{true};
 }
 
+double MPC::getSteeringResponseGain(double velocity) const
+{
+  return m_vehicle_model_ptr ? steeringResponseGain(*m_vehicle_model_ptr, velocity) : 1.0;
+}
+
 Float32MultiArrayStamped MPC::generateDiagData(
   const MPCTrajectory & reference_trajectory, const MPCData & mpc_data,
   const MPCMatrix & mpc_matrix, const Lateral & ctrl_cmd, const VectorXd & Uex,
@@ -160,9 +167,12 @@ Float32MultiArrayStamped MPC::generateDiagData(
   const double nearest_smooth_k = reference_trajectory.smooth_k.at(mpc_data.nearest_idx);
   const double wb = m_vehicle_model_ptr->getWheelbase();
   const double current_velocity = current_kinematics.twist.twist.linear.x;
-  const double wz_predicted = current_velocity * std::tan(mpc_data.predicted_steer) / wb;
-  const double wz_measured = current_velocity * std::tan(mpc_data.steer) / wb;
-  const double wz_command = current_velocity * std::tan(ctrl_cmd.steering_tire_angle) / wb;
+  const double response_length = wb / getSteeringResponseGain(current_velocity);
+  const double reference_length =
+    wb / getSteeringResponseGain(reference_trajectory.vx.at(mpc_data.nearest_idx));
+  const double wz_predicted = current_velocity * std::tan(mpc_data.predicted_steer) / response_length;
+  const double wz_measured = current_velocity * std::tan(mpc_data.steer) / response_length;
+  const double wz_command = current_velocity * std::tan(ctrl_cmd.steering_tire_angle) / response_length;
   const int iteration_num = m_qpsolver_ptr->getTakenIter();
   const double runtime = m_qpsolver_ptr->getRunTime();
   const double objective_value = m_qpsolver_ptr->getObjVal();
@@ -174,7 +184,7 @@ Float32MultiArrayStamped MPC::generateDiagData(
   append_diag(ctrl_cmd.steering_tire_angle);      // [0] final steering command (MPC + LPF)
   append_diag(Uex(0));                            // [1] mpc calculation result
   append_diag(mpc_matrix.Uref_ex(0));             // [2] feed-forward steering value
-  append_diag(std::atan(nearest_smooth_k * wb));  // [3] feed-forward steering value raw
+  append_diag(std::atan(nearest_smooth_k * reference_length));  // [3] feed-forward steering value raw
   append_diag(mpc_data.steer);                    // [4] current steering angle
   append_diag(mpc_data.lateral_err);              // [5] lateral error
   append_diag(tf2::getYaw(current_kinematics.pose.pose.orientation));  // [6] current_pose yaw
@@ -274,6 +284,9 @@ void MPC::setReferenceTrajectory(
   }
 
   m_reference_trajectory = mpc_traj_smoothed;
+  if (auto * model = dynamic_cast<ForwardSteeringResponseModel *>(m_vehicle_model_ptr.get())) {
+    model->setForwardTrajectory(m_is_forward_shift);
+  }
 }
 
 void MPC::resetPrevResult(const SteeringReport & current_steer)

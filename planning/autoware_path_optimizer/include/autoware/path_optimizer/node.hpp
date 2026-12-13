@@ -65,7 +65,7 @@ protected:  // for the static_centerline_generator package
     bool is_driving_forward_{true};
   };
   DrivingDirectionChecker driving_direction_checker_{};
-  // An unsuccessful continuity-constrained solve must not release a moving fallback.
+  // A failed native MPT solve requests a stop independently of the geometry.
   std::optional<bool> last_solve_succeeded_;
 
   // argument variables

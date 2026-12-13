@@ -23,6 +23,8 @@
 #include <autoware_utils/geometry/boost_polygon_utils.hpp>
 #include <autoware_utils/math/unit_conversion.hpp>
 
+#include <boost/geometry/algorithms/correct.hpp>
+#include <boost/geometry/algorithms/covered_by.hpp>
 #include <boost/geometry/algorithms/is_valid.hpp>
 
 #include <lanelet2_core/geometry/Point.h>
@@ -30,6 +32,7 @@
 #include <lanelet2_routing/RoutingGraphContainer.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <set>
@@ -822,6 +825,247 @@ std::vector<DrivableLanes> getNonOverlappingExpandedLanes(
     parameters.drivable_area_right_bound_offset, parameters.drivable_area_types_to_skip);
 }
 
+static std::pair<std::vector<Point>, bool> prepareBound(
+  const std::shared_ptr<const PlannerData> planner_data, const std::vector<DrivableLanes> & drivable_lanes,
+  bool expand_hatched, bool expand_intersections, bool expand_freespace, bool is_left);
+
+// A shared longitudinal coordinate is available when both boundaries are sampled at the
+// same cross-sections of a single directed Lanelet cycle. Preserve any independently
+// expanded geometry by requiring a point-for-point match with the prepared boundaries.
+static std::optional<std::vector<Point>> cycleCenterline(
+  const std::vector<DrivableLanes> & lanes, const PlannerData & data,
+  const std::vector<Point> & left, const std::vector<Point> & right)
+{
+  if (lanes.empty() || left.size() < 4 || left.size() != right.size() ||
+      !isSamePoint(left.front(), left.back()) || !isSamePoint(right.front(), right.back())) {
+    return std::nullopt;
+  }
+  std::vector<Point> center;
+  std::set<lanelet::Id> visited;
+  for (size_t i = 0; i < lanes.size(); ++i) {
+    // expandLanelets may create new bound objects and omit the custom centerline;
+    // the regulator-backed directed graph and endpoint IDs belong to the original map.
+    const auto & map = data.route_handler->getLaneletMapPtr();
+    const auto lane_id = lanes[i].left_lane.id();
+    const auto next_id = lanes[(i + 1) % lanes.size()].left_lane.id();
+    if (!map || !map->laneletLayer.exists(lane_id) || !map->laneletLayer.exists(next_id)) {
+      return std::nullopt;
+    }
+    const auto lane = data.route_handler->getLaneletsFromId(lane_id);
+    const auto next = data.route_handler->getLaneletsFromId(next_id);
+    if (lane.id() != lanes[i].right_lane.id() || !lanes[i].middle_lanes.empty() ||
+        !visited.insert(lane.id()).second) return std::nullopt;
+    const auto l = lane.leftBound3d();
+    const auto r = lane.rightBound3d();
+    if (l.size() < 2 || l.size() != r.size() ||
+        l.back().id() != next.leftBound3d().front().id() ||
+        r.back().id() != next.rightBound3d().front().id() ||
+        !checkHasSameLane(data.route_handler->getNextLanelets(lane), next)) return std::nullopt;
+    for (size_t j = i == 0 ? 0 : 1; j < l.size(); ++j) {
+      const auto k = center.size();
+      if (k >= left.size() ||
+          !isSamePoint(left[k], lanelet::utils::conversion::toGeomMsgPt(l[j])) ||
+          !isSamePoint(right[k], lanelet::utils::conversion::toGeomMsgPt(r[j]))) return std::nullopt;
+      Point point;
+      point.x = (left[k].x + right[k].x) * 0.5;
+      point.y = (left[k].y + right[k].y) * 0.5;
+      point.z = (left[k].z + right[k].z) * 0.5;
+      center.push_back(point);
+    }
+  }
+  if (center.size() != left.size()) return std::nullopt;
+  // Equal counts do not alone identify corresponding cross-sections. Check the
+  // left-to-right direction and near-normality against the directed midpoint path.
+  const auto n = center.size() - 1;
+  const double max_skew = std::sin(5.0 * M_PI / 180.0);
+  for (size_t k = 0; k < n; ++k) {
+    const auto & a = center[(k + n - 1) % n];
+    const auto & b = center[(k + 1) % n];
+    const double dx = b.x - a.x, dy = b.y - a.y;
+    const double wx = left[k].x - right[k].x, wy = left[k].y - right[k].y;
+    if (dx * wy - dy * wx <= 0.0 ||
+        std::abs(dx * wx + dy * wy) > max_skew * std::hypot(dx, dy) * std::hypot(wx, wy)) {
+      return std::nullopt;
+    }
+  }
+  return center;
+}
+
+// A geometrically valid polygon can still describe the wrong part of a directed
+// loop: independently clipping one bank may select the short backwards arc. Compare
+// both banks with the requested path using the same midpoint arc coordinate. This
+// also leaves valid two-point straight sections unchanged.
+static bool cycleBoundCoversPath(
+  const std::vector<Point> & center, const PathWithLaneId::_points_type & poses,
+  const std::vector<Point> & original, const std::vector<Point> & clipped)
+{
+  if (poses.size() < 2 || clipped.size() < 2 || original.size() != center.size()) return false;
+  std::vector<double> arc{0.0};
+  for (size_t i = 1; i < center.size(); ++i) {
+    const double ds = autoware_utils::calc_distance2d(center[i - 1], center[i]);
+    if (ds < 1e-6) return false;
+    arc.push_back(arc.back() + ds);
+  }
+  const double length = arc.back();
+  const auto station = [&](const Point & point, const std::vector<Point> & reference,
+                           const std::optional<double> yaw = std::nullopt) {
+    double best_distance = std::numeric_limits<double>::infinity();
+    double result = std::numeric_limits<double>::quiet_NaN();
+    for (size_t i = 0; i + 1 < reference.size(); ++i) {
+      const double dx = reference[i + 1].x - reference[i].x;
+      const double dy = reference[i + 1].y - reference[i].y;
+      const double norm = dx * dx + dy * dy;
+      if (norm < 1e-12 || (yaw && dx * std::cos(*yaw) + dy * std::sin(*yaw) <= 0.0)) continue;
+      const double x = point.x - reference[i].x, y = point.y - reference[i].y;
+      const double t = std::clamp((x * dx + y * dy) / norm, 0.0, 1.0);
+      const double distance = (x - t * dx) * (x - t * dx) + (y - t * dy) * (y - t * dy);
+      if (distance < best_distance) {
+        best_distance = distance;
+        result = arc[i] + t * (arc[i + 1] - arc[i]);
+      }
+    }
+    return result;
+  };
+  const double first = station(clipped.front(), original);
+  double previous = first, available = 0.0;
+  for (size_t i = 1; i < clipped.size(); ++i) {
+    const double next = station(clipped[i], original);
+    const double delta = std::remainder(next - previous, length);
+    if (!std::isfinite(delta) || delta < -1e-3) return false;
+    available += delta;
+    previous = next;
+  }
+  const double path_first = station(
+    poses.front().point.pose.position, center, tf2::getYaw(poses.front().point.pose.orientation));
+  double required = std::remainder(path_first - first, length);
+  if (!std::isfinite(required) || required < -1e-3) return false;
+  previous = path_first;
+  for (size_t i = 1; i < poses.size(); ++i) {
+    const double next = station(
+      poses[i].point.pose.position, center, tf2::getYaw(poses[i].point.pose.orientation));
+    const double delta = std::remainder(next - previous, length);
+    if (!std::isfinite(delta) || delta < -1e-3) return false;
+    required += delta;
+    previous = next;
+  }
+  return required <= available + 1e-3;
+}
+
+// Clip both bounds at identical cross-sections, following the actual sequence of path
+// poses through the seam. An annular full lap cannot be encoded as a single simple strip.
+static bool clipCycleBounds(
+  const std::vector<Point> & center, const PathWithLaneId::_points_type & poses,
+  const double vehicle_length, const double front_offset,
+  std::vector<Point> & left, std::vector<Point> & right,
+  const Pose * ego_pose = nullptr, const double vehicle_width = 0.0)
+{
+  if (poses.size() < 2) return false;
+  std::vector<double> arc{0.0};
+  for (size_t i = 1; i < center.size(); ++i) {
+    const double ds = autoware_utils::calc_distance2d(center[i - 1], center[i]);
+    if (ds < 1e-6) return false;
+    arc.push_back(arc.back() + ds);
+  }
+  const double length = arc.back();
+  auto station = [&](const auto & pose) {
+    const double yaw = tf2::getYaw(pose.orientation);
+    const double hx = std::cos(yaw), hy = std::sin(yaw);
+    double best_distance_sq = std::numeric_limits<double>::infinity();
+    double best_station = std::numeric_limits<double>::quiet_NaN();
+    for (size_t k = 0; k + 1 < center.size(); ++k) {
+      const double dx = center[k + 1].x - center[k].x, dy = center[k + 1].y - center[k].y;
+      if (dx * hx + dy * hy <= 0.0) continue;
+      const double x = pose.position.x - center[k].x, y = pose.position.y - center[k].y;
+      const double ds = arc[k + 1] - arc[k];
+      const double t = std::clamp((x * dx + y * dy) / (ds * ds), 0.0, 1.0);
+      const double ex = x - t * dx, ey = y - t * dy;
+      const double d2 = ex * ex + ey * ey;
+      if (d2 < best_distance_sq) {
+        best_distance_sq = d2;
+        best_station = arc[k] + t * ds;
+      }
+    }
+    return best_station;
+  };
+  const double start = station(poses.front().point.pose);
+  if (!std::isfinite(start)) return false;
+  double previous = start, span = 0.0;
+  for (size_t i = 1; i < poses.size(); ++i) {
+    const double current = station(poses[i].point.pose);
+    const double delta = std::remainder(current - previous, length);
+    if (delta < -1e-3 || !std::isfinite(delta)) return false;
+    span += delta;
+    previous = current;
+  }
+  // Leave an open cut outside the requested path. Reserve the vehicle's front
+  // overhang before adding optional pre-start and post-goal extensions.
+  constexpr double cut_gap = 0.02;
+  const double spare = length - span - cut_gap;
+  if (span <= 0.0 || spare <= 0.0) return false;
+  double lead_in = std::min(0.5, std::max(0.0, spare - front_offset));
+  double required_lead_out = front_offset;
+  if (ego_pose) {
+    // A path can start less than a rear overhang behind the measured ego pose.
+    // Reserve the projected *whole body*, not just base_link, before cutting the
+    // cycle. These are longitudinal margins; lateral clearance remains unchanged
+    // and is still checked by path_optimizer against its configured tolerance.
+    lead_in = 0.5;
+    const double rear = front_offset - vehicle_length;
+    constexpr double longitudinal_clearance = 0.05;
+    for (const double longitudinal : {rear, front_offset}) {
+      for (const double lateral : {-vehicle_width * 0.5, vehicle_width * 0.5}) {
+        const auto corner = [&](const Pose & pose) {
+          auto out = pose;
+          const double yaw = tf2::getYaw(pose.orientation);
+          out.position.x += longitudinal * std::cos(yaw) - lateral * std::sin(yaw);
+          out.position.y += longitudinal * std::sin(yaw) + lateral * std::cos(yaw);
+          return station(out);
+        };
+        const double ego_corner = std::remainder(corner(*ego_pose) - start, length);
+        const double goal_corner = std::remainder(
+          corner(poses.back().point.pose) - previous, length);
+        if (!std::isfinite(ego_corner) || !std::isfinite(goal_corner)) return false;
+        lead_in = std::max(lead_in, longitudinal_clearance - ego_corner);
+        required_lead_out = std::max(required_lead_out, goal_corner + longitudinal_clearance);
+      }
+    }
+    if (lead_in + required_lead_out > spare) return false;
+  }
+  // A finite near-full lap ends close behind its own start. Extending a whole
+  // vehicle length after the goal can bring that end cap back onto the current
+  // vehicle. Cover the goal footprint, without adding an unnecessary tail.
+  const double lead_out = ego_pose ? required_lead_out : std::max(
+    required_lead_out, std::min(vehicle_length, spare - lead_in));
+  if (lead_in + lead_out > spare) return false;
+  const double first = start >= lead_in ? start - lead_in : start - lead_in + length;
+  const double end = first + span + lead_in + lead_out;
+
+  auto clip = [&](const std::vector<Point> & bound) {
+    auto at = [&](double s) {
+      s = std::fmod(s, length);
+      const size_t k = static_cast<size_t>(std::upper_bound(arc.begin(), arc.end(), s) - arc.begin() - 1);
+      const double t = (s - arc[k]) / (arc[k + 1] - arc[k]);
+      Point p;
+      p.x = bound[k].x + t * (bound[k + 1].x - bound[k].x);
+      p.y = bound[k].y + t * (bound[k + 1].y - bound[k].y);
+      p.z = bound[k].z + t * (bound[k + 1].z - bound[k].z);
+      return p;
+    };
+    std::vector<Point> out{at(first)};
+    for (int lap = 0; lap <= 1; ++lap) {
+      for (size_t k = 0; k + 1 < arc.size(); ++k) {
+        const double s = lap * length + arc[k];
+        if (first + 1e-6 < s && s < end - 1e-6) out.push_back(bound[k]);
+      }
+    }
+    out.push_back(at(end));
+    return out;
+  };
+  left = clip(left);
+  right = clip(right);
+  return true;
+}
+
 void generateDrivableArea(
   PathWithLaneId & path, const std::vector<DrivableLanes> & lanes,
   const bool enable_expanding_hatched_road_markings, const bool enable_expanding_intersection_areas,
@@ -835,15 +1079,60 @@ void generateDrivableArea(
   path.left_bound.clear();
   path.right_bound.clear();
 
-  // Insert Position
-  path.left_bound = calcBound(
-    path, planner_data, lanes, enable_expanding_hatched_road_markings,
-    enable_expanding_intersection_areas, enable_expanding_freespace_areas, true,
-    is_driving_forward);
-  path.right_bound = calcBound(
-    path, planner_data, lanes, enable_expanding_hatched_road_markings,
-    enable_expanding_intersection_areas, enable_expanding_freespace_areas, false,
-    is_driving_forward);
+  auto [left, skip_left] = prepareBound(
+    planner_data, lanes, enable_expanding_hatched_road_markings,
+    enable_expanding_intersection_areas, enable_expanding_freespace_areas, true);
+  auto [right, skip_right] = prepareBound(
+    planner_data, lanes, enable_expanding_hatched_road_markings,
+    enable_expanding_intersection_areas, enable_expanding_freespace_areas, false);
+
+  path.left_bound = skip_left ? left : postProcess(left, path, planner_data, lanes, true, is_driving_forward);
+  path.right_bound = skip_right ? right : postProcess(right, path, planner_data, lanes, false, is_driving_forward);
+
+  // Leave an ordinary valid corridor byte-for-byte unchanged. A clipping seam can
+  // collapse one bank and enclose the loop interior in an apparently valid polygon.
+  const auto suspicious = [](const auto & bound) {
+    return bound.size() < 3 || isSamePoint(bound.front(), bound.back());
+  };
+  if (is_driving_forward && !skip_left && !skip_right &&
+      (suspicious(path.left_bound) || suspicious(path.right_bound))) {
+    const auto center = cycleCenterline(lanes, *planner_data, left, right);
+    if (center) {
+      autoware_utils::Polygon2d corridor;
+      for (const auto & p : path.left_bound) corridor.outer().emplace_back(p.x, p.y);
+      for (auto it = path.right_bound.rbegin(); it != path.right_bound.rend(); ++it) {
+        corridor.outer().emplace_back(it->x, it->y);
+      }
+      boost::geometry::correct(corridor);
+      const auto & params = planner_data->parameters;
+      const auto & ego = planner_data->self_odometry->pose.pose;
+      const auto poses = autoware::motion_utils::cropBackwardPoints(
+        path.points, ego.position, planner_data->findEgoSegmentIndex(path.points),
+        params.backward_path_length + params.input_path_interval);
+      if (!boost::geometry::is_valid(corridor) ||
+          !cycleBoundCoversPath(*center, poses, left, path.left_bound) ||
+          !cycleBoundCoversPath(*center, poses, right, path.right_bound)) {
+        if (clipCycleBounds(
+              *center, poses, params.vehicle_length, params.base_link2front, left, right,
+              &ego, params.vehicle_width)) {
+          autoware_utils::Polygon2d candidate;
+          for (const auto & p : left) candidate.outer().emplace_back(p.x, p.y);
+          for (auto it = right.rbegin(); it != right.rend(); ++it) {
+            candidate.outer().emplace_back(it->x, it->y);
+          }
+          boost::geometry::correct(candidate);
+          const bool covers_path = std::all_of(poses.begin(), poses.end(), [&](const auto & point) {
+            const auto & p = point.point.pose.position;
+            return boost::geometry::covered_by(autoware_utils::Point2d(p.x, p.y), candidate);
+          });
+          if (boost::geometry::is_valid(candidate) && covers_path) {
+            path.left_bound = std::move(left);
+            path.right_bound = std::move(right);
+          }
+        }
+      }
+    }
+  }
 
   if (path.left_bound.empty() || path.right_bound.empty()) {
     auto clock{rclcpp::Clock{RCL_ROS_TIME}};
@@ -1633,11 +1922,11 @@ std::vector<geometry_msgs::msg::Point> postProcess(
 }
 
 // calculate bounds from drivable lanes and hatched road markings
-std::vector<geometry_msgs::msg::Point> calcBound(
-  const PathWithLaneId & path, const std::shared_ptr<const PlannerData> planner_data,
+static std::pair<std::vector<Point>, bool> prepareBound(
+  const std::shared_ptr<const PlannerData> planner_data,
   const std::vector<DrivableLanes> & drivable_lanes,
   const bool enable_expanding_hatched_road_markings, const bool enable_expanding_intersection_areas,
-  const bool enable_expanding_freespace_areas, const bool is_left, const bool is_driving_forward)
+  const bool enable_expanding_freespace_areas, const bool is_left)
 {
   using autoware::motion_utils::removeOverlapPoints;
 
@@ -1680,12 +1969,6 @@ std::vector<geometry_msgs::msg::Point> calcBound(
       planner_data, is_left);
   }();
 
-  const auto post_process = [&](const auto & bound, const auto skip) {
-    return skip
-             ? bound
-             : postProcess(bound, path, planner_data, drivable_lanes, is_left, is_driving_forward);
-  };
-
   // if there is no drivable area defined by polygon, return original drivable bound.
   // if there are hatched road markings, expand drivable bound with the polygon.
   // if there are intersection areas, expand drivable bound with the polygon.
@@ -1698,7 +1981,20 @@ std::vector<geometry_msgs::msg::Point> calcBound(
       getBoundWithIntersectionAreas(bound_points, route_handler, drivable_lanes, is_left);
   }
 
-  return post_process(removeOverlapPoints(to_ros_point(bound_points)), skip_post_process);
+  return {removeOverlapPoints(to_ros_point(bound_points)), skip_post_process};
+}
+
+// calculate bounds from drivable lanes and hatched road markings
+std::vector<geometry_msgs::msg::Point> calcBound(
+  const PathWithLaneId & path, const std::shared_ptr<const PlannerData> planner_data,
+  const std::vector<DrivableLanes> & drivable_lanes,
+  const bool enable_expanding_hatched_road_markings, const bool enable_expanding_intersection_areas,
+  const bool enable_expanding_freespace_areas, const bool is_left, const bool is_driving_forward)
+{
+  auto [bound, skip] = prepareBound(
+    planner_data, drivable_lanes, enable_expanding_hatched_road_markings,
+    enable_expanding_intersection_areas, enable_expanding_freespace_areas, is_left);
+  return skip ? bound : postProcess(bound, path, planner_data, drivable_lanes, is_left, is_driving_forward);
 }
 
 std::vector<DrivableLanes> combineDrivableLanes(

@@ -75,6 +75,19 @@
           "type": "number",
           "default": 25,
           "description": "Number of points for moving average path filter."
+        },
+        "pure_pursuit_forward_steering_tangent_gain": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 1.0,
+          "description": "Forward-trajectory curvature multiplier on tan(reported steering); reverse geometry remains unity. Does not change physical wheelbase."
+        },
+        "pure_pursuit_steering_command_limit_rad": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1.5707963267948966,
+          "description": "Controller steering-command cap in radians, not above the vehicle steering limit. Defaults to vehicle max_steer_angle when omitted."
         }
       },
       "required": [
@@ -103,8 +116,12 @@
           "$ref": "#/definitions/pure_pursuit_params"
         }
       },
-      "required": ["ros__parameters"]
+      "required": [
+        "ros__parameters"
+      ]
     }
   },
-  "required": ["/**"]
+  "required": [
+    "/**"
+  ]
 }

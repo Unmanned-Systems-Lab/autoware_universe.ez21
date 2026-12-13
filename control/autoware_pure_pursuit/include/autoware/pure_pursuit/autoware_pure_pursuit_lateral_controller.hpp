@@ -74,6 +74,8 @@ struct Param
   // Global Parameters
   double wheel_base;
   double max_steering_angle;  // [rad]
+  double forward_steering_tangent_gain;
+  double steering_command_limit_rad;
 
   // Algorithm Parameters
   double ld_velocity_ratio;
@@ -102,6 +104,8 @@ class PurePursuitLateralController : public LateralControllerBase
 public:
   /// \param node Reference to the node used only for the component and parameter initialization.
   explicit PurePursuitLateralController(rclcpp::Node & node);
+  /// Read-only status of the most recent native control solve, including held-command fallback.
+  bool hasValidControlSolution() const { return control_solution_valid_; }
 
 private:
   rclcpp::Clock::SharedPtr clock_;
@@ -112,6 +116,8 @@ private:
   nav_msgs::msg::Odometry current_odometry_;
   autoware_vehicle_msgs::msg::SteeringReport current_steering_;
   boost::optional<Lateral> prev_cmd_;
+  double active_steering_gain_{1.0};
+  bool control_solution_valid_{false};
 
   // Debug Publisher
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_debug_marker_;
@@ -136,8 +142,10 @@ private:
   /**
    * @brief compute control command for path follow with a constant control period
    */
-  bool isReady([[maybe_unused]] const InputData & input_data) override;
+  bool isReady(const InputData & input_data) override;
   LateralOutput run(const InputData & input_data) override;
+  bool hasValidGeometry(const InputData & input_data) const;
+  LateralOutput unavailableOutput() const;
 
   Lateral generateCtrlCmdMsg(const double target_curvature);
 

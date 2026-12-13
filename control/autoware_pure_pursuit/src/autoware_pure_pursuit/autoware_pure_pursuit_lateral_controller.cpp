@@ -36,9 +36,12 @@
 
 #include <autoware_utils/geometry/geometry.hpp>
 #include <autoware_vehicle_info_utils/vehicle_info_utils.hpp>
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -62,7 +65,9 @@ PurePursuitLateralController::PurePursuitLateralController(rclcpp::Node & node)
 : clock_(node.get_clock()),
   logger_(node.get_logger().get_child("lateral_controller")),
   tf_buffer_(clock_),
-  tf_listener_(tf_buffer_)
+  // InputData already carries map-frame poses; this controller never queries TF.
+  // Avoid an unused worker racing its destructor when parameter validation throws.
+  tf_listener_(tf_buffer_, false)
 {
   pure_pursuit_ = std::make_unique<PurePursuit>();
 
@@ -70,6 +75,31 @@ PurePursuitLateralController::PurePursuitLateralController(rclcpp::Node & node)
   const auto vehicle_info = autoware::vehicle_info_utils::VehicleInfoUtils(node).getVehicleInfo();
   param_.wheel_base = vehicle_info.wheel_base_m;
   param_.max_steering_angle = vehicle_info.max_steer_angle_rad;
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  descriptor.description =
+    "Forward trajectory curvature multiplier on tan(reported steering); reverse uses unity";
+  param_.forward_steering_tangent_gain = node.declare_parameter<double>(
+    "pure_pursuit_forward_steering_tangent_gain", 1.0, descriptor);
+  if (
+    !std::isfinite(param_.forward_steering_tangent_gain) ||
+    param_.forward_steering_tangent_gain <= 0.0 ||
+    param_.forward_steering_tangent_gain > 1.0 ||
+    !std::isfinite(param_.wheel_base / param_.forward_steering_tangent_gain)) {
+    throw std::invalid_argument(
+      "pure_pursuit_forward_steering_tangent_gain must be finite in (0, 1]");
+  }
+  descriptor.description = "Controller command limit in radians, within the vehicle steering limit";
+  param_.steering_command_limit_rad = node.declare_parameter<double>(
+    "pure_pursuit_steering_command_limit_rad", param_.max_steering_angle, descriptor);
+  if (
+    !std::isfinite(param_.steering_command_limit_rad) ||
+    param_.steering_command_limit_rad <= 0.0 ||
+    param_.steering_command_limit_rad > param_.max_steering_angle ||
+    param_.steering_command_limit_rad >= M_PI_2) {
+    throw std::invalid_argument(
+      "pure_pursuit_steering_command_limit_rad must be positive and within vehicle limits");
+  }
 
   // Algorithm Parameters
   param_.ld_velocity_ratio = node.declare_parameter<double>("ld_velocity_ratio");
@@ -145,8 +175,11 @@ TrajectoryPoint PurePursuitLateralController::calcNextPose(
 {
   geometry_msgs::msg::Transform transform;
   transform.translation = autoware_utils::create_translation(ds, 0.0, 0.0);
-  transform.rotation =
-    planning_utils::getQuaternionFromYaw(((tan(cmd.steering_tire_angle) * ds) / param_.wheel_base));
+  const double limited_steer = std::clamp(
+    static_cast<double>(cmd.steering_tire_angle), -param_.steering_command_limit_rad,
+    param_.steering_command_limit_rad);
+  transform.rotation = planning_utils::getQuaternionFromYaw(
+    active_steering_gain_ * std::tan(limited_steer) * ds / param_.wheel_base);
   TrajectoryPoint output_p;
 
   tf2::Transform tf_pose;
@@ -169,7 +202,9 @@ void PurePursuitLateralController::setResampledTrajectory()
   trajectory_resampled_ = std::make_shared<autoware_planning_msgs::msg::Trajectory>(
     autoware::motion_utils::resampleTrajectory(
       autoware::motion_utils::convertToTrajectory(input_tp_array), out_arclength));
-  trajectory_resampled_->points.back() = trajectory_.points.back();
+  if (!trajectory_resampled_->points.empty() && !trajectory_.points.empty()) {
+    trajectory_resampled_->points.back() = trajectory_.points.back();
+  }
   trajectory_resampled_->header = trajectory_.header;
   output_tp_array_ = autoware::motion_utils::convertToTrajectoryPointArray(*trajectory_resampled_);
 }
@@ -335,27 +370,92 @@ boost::optional<Trajectory> PurePursuitLateralController::generatePredictedTraje
   return predicted_trajectory;
 }
 
-bool PurePursuitLateralController::isReady([[maybe_unused]] const InputData & input_data)
+bool PurePursuitLateralController::hasValidGeometry(const InputData & input_data) const
 {
-  return true;
+  const auto finite_pose = [](const geometry_msgs::msg::Pose & pose) {
+    const auto & p = pose.position;
+    const auto & q = pose.orientation;
+    const double norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+           std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) &&
+           std::isfinite(q.w) && std::isfinite(norm2) && norm2 > 1e-12;
+  };
+  const auto & points = input_data.current_trajectory.points;
+  if (
+    points.size() < 3 || !finite_pose(input_data.current_odometry.pose.pose) ||
+    !std::isfinite(input_data.current_odometry.twist.twist.linear.x) ||
+    !std::isfinite(input_data.current_steering.steering_tire_angle)) {
+    return false;
+  }
+  double length = 0.0;
+  for (size_t i = 0; i < points.size(); ++i) {
+    const auto & p = points[i];
+    if (
+      !finite_pose(p.pose) || !std::isfinite(p.longitudinal_velocity_mps) ||
+      !std::isfinite(p.lateral_velocity_mps) || !std::isfinite(p.acceleration_mps2) ||
+      !std::isfinite(p.heading_rate_rps) || !std::isfinite(p.front_wheel_angle_rad) ||
+      !std::isfinite(p.rear_wheel_angle_rad)) {
+      return false;
+    }
+    if (i != 0) {
+      const auto & previous = points[i - 1].pose.position;
+      length += std::hypot(p.pose.position.x - previous.x, p.pose.position.y - previous.y);
+    }
+  }
+  // Do not reject an individual repeated point: native resampling remains responsible for it.
+  return std::isfinite(length) && length > 1e-9;
+}
+
+bool PurePursuitLateralController::isReady(const InputData & input_data)
+{
+  const bool ready = hasValidGeometry(input_data);
+  if (!ready) {
+    control_solution_valid_ = false;
+  }
+  return ready;
+}
+
+LateralOutput PurePursuitLateralController::unavailableOutput() const
+{
+  LateralOutput output;
+  // Keep the original timestamp. With no previous valid command, stamp stays zero.
+  // The common controller's timeout then blocks publication; never refresh a fallback zero.
+  if (prev_cmd_) {
+    output.control_cmd = *prev_cmd_;
+  }
+  output.sync_data.is_steer_converged = false;
+  return output;
 }
 
 LateralOutput PurePursuitLateralController::run(const InputData & input_data)
 {
+  control_solution_valid_ = false;
+  if (!hasValidGeometry(input_data)) {
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 5000, "invalid pure_pursuit input geometry");
+    return unavailableOutput();
+  }
   current_pose_ = input_data.current_odometry.pose.pose;
   trajectory_ = input_data.current_trajectory;
   current_odometry_ = input_data.current_odometry;
   current_steering_ = input_data.current_steering;
 
   setResampledTrajectory();
+  if (trajectory_resampled_->points.size() < 3) {
+    RCLCPP_WARN_THROTTLE(logger_, *clock_, 5000, "resampled pure_pursuit path has fewer than 3 points");
+    return unavailableOutput();
+  }
   if (param_.enable_path_smoothing) {
     averageFilterTrajectory(*trajectory_resampled_);
   }
+  const auto direction = planning_utils::getLaneDirection(
+    planning_utils::extractPoses(*trajectory_resampled_), 0.05);
+  // Derive direction from the trajectory, not the noisy signed INS speed at a standstill.
+  active_steering_gain_ = direction == 0 ? param_.forward_steering_tangent_gain : 1.0;
   const auto cmd_msg = generateOutputControlCmd();
 
   LateralOutput output;
   output.control_cmd = cmd_msg;
-  output.sync_data.is_steer_converged = calcIsSteerConverged(cmd_msg);
+  output.sync_data.is_steer_converged = control_solution_valid_ && calcIsSteerConverged(cmd_msg);
 
   // calculate predicted trajectory with iterative calculation
   const auto predicted_trajectory = generatePredictedTrajectory();
@@ -378,6 +478,7 @@ Lateral PurePursuitLateralController::generateOutputControlCmd()
 {
   // Generate the control command
   const auto pp_output = calcTargetCurvature(true, current_odometry_.pose.pose);
+  control_solution_valid_ = static_cast<bool>(pp_output);
   Lateral output_cmd;
 
   if (pp_output) {
@@ -390,7 +491,8 @@ Lateral PurePursuitLateralController::generateOutputControlCmd()
     if (prev_cmd_) {
       output_cmd = *prev_cmd_;
     } else {
-      output_cmd = generateCtrlCmdMsg(0.0);
+      // No previous valid solution: leave stamp zero for the common timeout guard.
+      output_cmd = Lateral{};
     }
   }
   return output_cmd;
@@ -399,11 +501,11 @@ Lateral PurePursuitLateralController::generateOutputControlCmd()
 Lateral PurePursuitLateralController::generateCtrlCmdMsg(const double target_curvature)
 {
   const double tmp_steering =
-    planning_utils::convertCurvatureToSteeringAngle(param_.wheel_base, target_curvature);
+    std::atan(param_.wheel_base * target_curvature / active_steering_gain_);
   Lateral cmd;
   cmd.stamp = clock_->now();
   cmd.steering_tire_angle = static_cast<float>(
-    std::min(std::max(tmp_steering, -param_.max_steering_angle), param_.max_steering_angle));
+    std::clamp(tmp_steering, -param_.steering_command_limit_rad, param_.steering_command_limit_rad));
 
   // pub_ctrl_cmd_->publish(cmd);
   return cmd;

@@ -6,6 +6,18 @@
     "vehicle_model": {
       "type": "object",
       "properties": {
+        "mpc_steering_command_limit_rad": {
+          "description": "Maximum absolute steering angle available to the MPC model and solver [rad]. Defaults to the vehicle max_steer_angle and must not exceed it.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "mpc_forward_steering_tangent_gain": {
+          "description": "Forward kinematic curvature multiplier on the tangent of the reported steering angle. Reverse and unconfigured vehicles use unity.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 1.0
+        },
         "vehicle_model_type": {
           "type": "string",
           "description": "vehicle model type for mpc prediction",

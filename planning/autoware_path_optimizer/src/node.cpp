@@ -23,6 +23,7 @@
 #include "autoware/path_optimizer/utils/trajectory_utils.hpp"
 #include "rclcpp/time.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -285,13 +286,12 @@ void PathOptimizer::onPath(const Path::ConstSharedPtr path_ptr)
 
   // 3. extend trajectory to connect the optimized trajectory and the following path smoothly
   auto full_traj_points = extendTrajectory(planner_data.traj_points, optimized_traj_points);
-
-  // 4. set zero velocity after stop point
+  if (mpt_optimizer_ptr_->forwardHorizon() > 0.0) {
+    insertZeroVelocityOutsideDrivableArea(planner_data, full_traj_points);
+  }
   setZeroVelocityAfterStopPoint(full_traj_points);
-  if (!last_solve_succeeded_.value_or(true)) {
-    for (auto & point : full_traj_points) {
-      point.longitudinal_velocity_mps = 0.0;
-    }
+  if (!last_solve_succeeded_.value_or(false)) {
+    for (auto & point : full_traj_points) point.longitudinal_velocity_mps = 0.0F;
   }
 
   // 5. publish debug data
@@ -326,6 +326,7 @@ bool PathOptimizer::checkInputPath(const Path & path, rclcpp::Clock clock) const
 
 void PathOptimizer::onCheckPathOptimizationValid(diagnostic_updater::DiagnosticStatusWrapper & stat)
 {
+  stat.add("mpt_last_solve_failed", last_solve_succeeded_.has_value() && !*last_solve_succeeded_);
   if (is_optimization_failed_) {
     const std::string error_msg =
       "[Path Optimizer]: Emergency Brake due to prolonged MPT Optimizer failure";
@@ -365,7 +366,9 @@ std::vector<TrajectoryPoint> PathOptimizer::generateOptimizedTrajectory(
   auto optimized_traj_points = optimizeTrajectory(planner_data);
 
   // 2. insert zero velocity when trajectory is over drivable area
-  insertZeroVelocityOutsideDrivableArea(planner_data, optimized_traj_points);
+  if (mpt_optimizer_ptr_->forwardHorizon() == 0.0) {
+    insertZeroVelocityOutsideDrivableArea(planner_data, optimized_traj_points);
+  }
 
   // 3. publish debug marker
   publishDebugMarkerOfOptimization(optimized_traj_points);
@@ -384,8 +387,7 @@ std::vector<TrajectoryPoint> PathOptimizer::optimizeTrajectory(const PlannerData
   }
   if (enable_skip_optimization_) return p.traj_points;
 
-  // A manually repositioned vehicle must acquire a new departure curve. A failed
-  // geometric match never promotes the unoptimized input to a driveable trajectory.
+  // A manually repositioned vehicle must reacquire geometry through the native MPT solve.
   if (!mpt_optimizer_ptr_->canTrackPrevious(p.ego_pose)) {
     resetPreviousData();
     last_solve_succeeded_.reset();
@@ -548,9 +550,24 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
   //       they have high curvature.
   //       Therefore, these points should be ignored to check if being outside the drivable area
   constexpr int num_points_ignore_drivable_area = 5;
-  const int end_idx = std::min(
+  const int legacy_end = std::min(
     static_cast<int>(optimized_traj_points.size()) - 1,
     mpt_optimizer_ptr_->getNumberOfPoints() - num_points_ignore_drivable_area);
+  size_t end_idx = static_cast<size_t>(std::max(0, legacy_end));
+  if (mpt_optimizer_ptr_->forwardHorizon() > 0.0) {
+    // The final path includes the splice and the reference beyond the MPT window.
+    // Use physical arc distance on that path; its output knots are denser than MPT.
+    const double coverage =
+      mpt_optimizer_ptr_->getNumberOfPoints() * mpt_optimizer_ptr_->getDeltaArcLength();
+    double checked_distance = 0.0;
+    end_idx = ego_idx + 1;
+    while (end_idx < optimized_traj_points.size()) {
+      checked_distance += autoware_utils::calc_distance2d(
+        optimized_traj_points[end_idx - 1], optimized_traj_points[end_idx]);
+      ++end_idx;
+      if (checked_distance >= coverage) break;
+    }
+  }
 
   // 3. assign zero velocity to the first point being outside the drivable area
   const auto allowed = geometry_utils::makeLateralToleranceArea(
@@ -563,7 +580,7 @@ void PathOptimizer::insertZeroVelocityOutsideDrivableArea(
       !(allowed && allowed->covers(planner_data.ego_pose, vehicle_info_))) {
       return ego_idx;
     }
-    for (size_t i = ego_idx; i < static_cast<size_t>(end_idx); ++i) {
+    for (size_t i = ego_idx; i < end_idx; ++i) {
       const auto & traj_point = optimized_traj_points.at(i);
 
       // check if the footprint is outside the drivable area
@@ -653,9 +670,14 @@ std::vector<TrajectoryPoint> PathOptimizer::extendTrajectory(
   // crop trajectory for extension
   constexpr double joint_traj_max_length_for_smoothing = 15.0;
   constexpr double joint_traj_min_length_for_smoothing = 5.0;
-  const auto joint_end_traj_point_idx = trajectory_utils::getPointIndexAfter(
+  auto joint_end_traj_point_idx = trajectory_utils::getPointIndexAfter(
     traj_points, joint_start_pose.position, joint_start_traj_seg_idx,
     joint_traj_max_length_for_smoothing, joint_traj_min_length_for_smoothing);
+  if (mpt_optimizer_ptr_->forwardHorizon() > 0.0 && !joint_end_traj_point_idx && traj_points.size() >= 2) {
+    const double remaining = autoware::motion_utils::calcSignedArcLength(
+      traj_points, joint_start_pose.position, joint_start_traj_seg_idx, traj_points.size() - 1);
+    if (remaining > 1e-3) joint_end_traj_point_idx = traj_points.size() - 1;
+  }
   if (!joint_end_traj_point_idx) {
     return trajectory_utils::resampleTrajectoryPoints(
       optimized_traj_points, traj_param_.output_delta_arc_length);
@@ -680,6 +702,42 @@ std::vector<TrajectoryPoint> PathOptimizer::extendTrajectory(
   // resample trajectory points
   auto resampled_traj_points = trajectory_utils::resampleTrajectoryPoints(
     full_traj_points, traj_param_.output_delta_arc_length);
+
+  // Propagate input velocity ceilings across the geometric join.
+  if (mpt_optimizer_ptr_->forwardHorizon() > 0.0 && resampled_traj_points.size() >= 2) {
+    const auto & end_pose = traj_points[*joint_end_traj_point_idx].pose;
+    const size_t output_start = trajectory_utils::findEgoSegmentIndex(
+      resampled_traj_points, joint_start_pose, ego_nearest_param_);
+    const size_t output_end = trajectory_utils::findEgoSegmentIndex(
+      resampled_traj_points, end_pose, ego_nearest_param_);
+    const double output_length = autoware::motion_utils::calcSignedArcLength(
+      resampled_traj_points, joint_start_pose.position, output_start, end_pose.position, output_end);
+    const double input_length = autoware::motion_utils::calcSignedArcLength(
+      traj_points, joint_start_pose.position, joint_start_traj_seg_idx, *joint_end_traj_point_idx);
+    if (output_length > 1e-3 && input_length > 1e-3) {
+      size_t lower = joint_start_traj_seg_idx;
+      double next_s = autoware::motion_utils::calcSignedArcLength(
+        traj_points, joint_start_pose.position, joint_start_traj_seg_idx, lower + 1);
+      for (size_t i = output_start; i <= output_end + 1; ++i) {
+        const double along = autoware::motion_utils::calcSignedArcLength(
+          resampled_traj_points, joint_start_pose.position, output_start, i);
+        const double sample_s = input_length * std::clamp(along / output_length, 0.0, 1.0);
+        auto & speed = resampled_traj_points[i].longitudinal_velocity_mps;
+        const auto cap = [&](const size_t j) {
+          const auto v = traj_points[j].longitudinal_velocity_mps;
+          if (v > 0.0F) speed = std::min(speed, v);
+        };
+        cap(lower);
+        while (lower < *joint_end_traj_point_idx && next_s <= sample_s) {
+          cap(++lower);
+          if (lower < *joint_end_traj_point_idx) {
+            next_s += autoware_utils::calc_distance2d(traj_points[lower], traj_points[lower + 1]);
+          }
+        }
+        if (lower < *joint_end_traj_point_idx) cap(lower + 1);
+      }
+    }
+  }
 
   // update stop velocity on joint
   for (size_t i = joint_start_traj_seg_idx + 1; i <= *joint_end_traj_point_idx; ++i) {

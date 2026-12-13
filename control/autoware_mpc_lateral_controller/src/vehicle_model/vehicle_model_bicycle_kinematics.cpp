@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "autoware/mpc_lateral_controller/vehicle_model/vehicle_model_bicycle_kinematics.hpp"
+#include "forward_steering_response.hpp"
 
 #include <cmath>
 
@@ -22,6 +23,7 @@ KinematicsBicycleModel::KinematicsBicycleModel(
   const double wheelbase, const double steer_lim, const double steer_tau)
 : VehicleModelInterface(/* dim_x */ 3, /* dim_u */ 1, /* dim_y */ 2, wheelbase)
 {
+  m_velocity = 0.0;
   m_steer_lim = steer_lim;
   m_steer_tau = steer_tau;
 }
@@ -33,7 +35,9 @@ void KinematicsBicycleModel::calculateDiscreteMatrix(
   auto sign = [](double x) { return (x > 0.0) - (x < 0.0); };
 
   /* Linearize delta around delta_r (reference delta) */
-  double delta_r = atan(m_wheelbase * m_curvature);
+  // Curvature = gain * tan(reported steering) / physical wheelbase.
+  const double response_length = m_wheelbase / steeringResponseGain(*this, m_velocity);
+  double delta_r = atan(response_length * m_curvature);
   if (std::abs(delta_r) >= m_steer_lim) {
     delta_r = m_steer_lim * static_cast<double>(sign(delta_r));
   }
@@ -43,7 +47,7 @@ void KinematicsBicycleModel::calculateDiscreteMatrix(
     velocity = 1e-04 * (m_velocity >= 0 ? 1 : -1);
   }
 
-  a_d << 0.0, velocity, 0.0, 0.0, 0.0, velocity / m_wheelbase * cos_delta_r_squared_inv, 0.0, 0.0,
+  a_d << 0.0, velocity, 0.0, 0.0, 0.0, velocity / response_length * cos_delta_r_squared_inv, 0.0, 0.0,
     -1.0 / m_steer_tau;
 
   b_d << 0.0, 0.0, 1.0 / m_steer_tau;
@@ -52,7 +56,7 @@ void KinematicsBicycleModel::calculateDiscreteMatrix(
 
   w_d << 0.0,
     -velocity * m_curvature +
-      velocity / m_wheelbase * (tan(delta_r) - delta_r * cos_delta_r_squared_inv),
+      velocity / response_length * (tan(delta_r) - delta_r * cos_delta_r_squared_inv),
     0.0;
 
   // bilinear discretization for ZOH system
@@ -66,7 +70,8 @@ void KinematicsBicycleModel::calculateDiscreteMatrix(
 
 void KinematicsBicycleModel::calculateReferenceInput(Eigen::MatrixXd & u_ref)
 {
-  u_ref(0, 0) = std::atan(m_wheelbase * m_curvature);
+  const double response_length = m_wheelbase / steeringResponseGain(*this, m_velocity);
+  u_ref(0, 0) = std::atan(response_length * m_curvature);
 }
 
 MPCTrajectory KinematicsBicycleModel::calculatePredictedTrajectoryInWorldCoordinate(
@@ -106,7 +111,8 @@ MPCTrajectory KinematicsBicycleModel::calculatePredictedTrajectoryInWorldCoordin
     Eigen::Vector3d dstate = Eigen::Vector3d::Zero();
     dstate(0) = velocity * std::cos(yaw);
     dstate(1) = velocity * std::sin(yaw);
-    dstate(2) = velocity * std::tan(input) / m_wheelbase;
+    const double response_length = m_wheelbase / steeringResponseGain(*this, velocity);
+    dstate(2) = velocity * std::tan(input) / response_length;
 
     // Note: don't do "return state_w + dstate * dt", which does not work due to the lazy evaluation
     // in Eigen.
