@@ -16,6 +16,7 @@
 #define AUTOWARE__PID_LONGITUDINAL_CONTROLLER__PID_LONGITUDINAL_CONTROLLER_HPP_
 
 #include "autoware/pid_longitudinal_controller/debug_values.hpp"
+#include "autoware/pid_longitudinal_controller/launch_recovery.hpp"
 #include "autoware/pid_longitudinal_controller/longitudinal_controller_utils.hpp"
 #include "autoware/pid_longitudinal_controller/lowpass_filter.hpp"
 #include "autoware/pid_longitudinal_controller/pid.hpp"
@@ -145,6 +146,8 @@ private:
   bool m_enable_slope_compensation;
   bool m_enable_large_tracking_error_emergency;
   bool m_enable_keep_stopped_until_steer_convergence;
+  bool m_in_curve{false};
+  LaunchRecovery m_launch_recovery{};
 
   // smooth stop transition
   struct StateTransitionParams

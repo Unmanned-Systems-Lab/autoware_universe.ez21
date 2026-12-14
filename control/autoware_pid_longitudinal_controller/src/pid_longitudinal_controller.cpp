@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "autoware/pid_longitudinal_controller/pid_longitudinal_controller.hpp"
+#include "autoware/pid_longitudinal_controller/curve_entry.hpp"
 
 #include "autoware/motion_utils/marker/marker_helper.hpp"
 #include "autoware/motion_utils/trajectory/trajectory.hpp"
@@ -516,6 +517,7 @@ PidLongitudinalController::ControlData PidLongitudinalController::getControlData
   // shift
   control_data.shift = getCurrentShift(control_data);
   if (control_data.shift != m_prev_shift) {
+    m_in_curve = false;
     m_pid_vel.reset();
   }
   m_prev_shift = control_data.shift;
@@ -606,6 +608,7 @@ void PidLongitudinalController::changeControlState(
     }
   }
   m_control_state = control_state;
+  if (control_state != ControlState::DRIVE) m_in_curve = false;
 }
 
 void PidLongitudinalController::updateControlState(const ControlData & control_data)
@@ -801,6 +804,9 @@ PidLongitudinalController::Motion PidLongitudinalController::calcCtrlCmd(
   const ControlData & control_data)
 {
   const size_t target_idx = control_data.target_idx;
+  if (m_control_state != ControlState::DRIVE) {
+    m_launch_recovery.reset();
+  }
 
   // velocity and acceleration command
   Motion ctrl_cmd_as_pedal_pos{
@@ -1146,9 +1152,18 @@ double PidLongitudinalController::applyVelocityFeedback(const ControlData & cont
 
   const double error_vel_filtered = m_lpf_vel_error->filter(diff_vel);
 
+  // Release stored drive effort once, including when low speed freezes integration.
+  // Keep the original filters, negative feedback, stopping and jerk limits.
+  const bool in_curve = is_under_control && control_data.shift == Shift::Forward &&
+    inCurveWindow(control_data.interpolated_traj.points, control_data.nearest_idx, m_in_curve);
+  const bool entering = in_curve && !m_in_curve;
+  m_in_curve = in_curve;
+  if (entering) m_pid_vel.releasePositiveIntegral();
+  const bool integrate = enable_integration && !(entering && error_vel_filtered > 0.0);
+
   std::vector<double> pid_contributions(3);
   const double pid_acc =
-    m_pid_vel.calculate(error_vel_filtered, control_data.dt, enable_integration, pid_contributions);
+    m_pid_vel.calculate(error_vel_filtered, control_data.dt, integrate, pid_contributions);
 
   // Feedforward scaling:
   // This is for the coordinate conversion where feedforward is applied, from Time to Arclength.
@@ -1162,7 +1177,26 @@ double PidLongitudinalController::applyVelocityFeedback(const ControlData & cont
   const double ff_acc =
     control_data.interpolated_traj.points.at(control_data.target_idx).acceleration_mps2 * ff_scale;
 
-  const double feedback_acc = ff_acc + pid_acc;
+  // Apply only during a confirmed relaunch. Keep the stored integral, history and
+  // all normal stop, jerk, slope and acceleration limit processing intact.
+  const auto & p = m_state_transition_params;
+  const double stop_guard = std::max(
+    {3.0, p.stopping_state_stop_dist, p.drive_state_stop_dist + p.drive_state_offset_stop_dist});
+  const auto & odom = m_current_kinematic_state;
+  const auto & pos = odom.pose.pose.position;
+  const bool allow_release =
+    m_control_state == ControlState::DRIVE && is_under_control &&
+    !m_current_operation_mode.is_in_transition && control_data.shift == Shift::Forward &&
+    lateral_sync_data_.is_steer_converged && !enable_integration && error_vel_filtered > 0.0 &&
+    control_data.stop_dist > stop_guard && m_prev_ctrl_cmd.acc >= -0.02 && ff_acc >= 0.0 &&
+    control_data.interpolated_traj.points.at(control_data.nearest_idx).longitudinal_velocity_mps >= 0.20;
+  const double relief = m_launch_recovery.update(
+    allow_release, clock_->now().nanoseconds(), rclcpp::Time(odom.header.stamp).nanoseconds(),
+    rclcpp::Time(m_trajectory.header.stamp).nanoseconds(), pos.x, pos.y, current_vel,
+    odom.twist.twist.linear.y, target_motion.vel, pid_contributions.at(1), ff_acc + pid_acc);
+  const double corrected = m_pid_vel.limitFeedback(pid_acc + relief);
+  pid_contributions.at(1) += corrected - pid_acc;
+  const double feedback_acc = ff_acc + corrected;
 
   m_debug_values.setValues(DebugValues::TYPE::ACC_CMD_PID_APPLIED, feedback_acc);
   m_debug_values.setValues(DebugValues::TYPE::ERROR_VEL_FILTERED, error_vel_filtered);

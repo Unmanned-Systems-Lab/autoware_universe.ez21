@@ -15,6 +15,7 @@
 #ifndef AUTOWARE__PID_LONGITUDINAL_CONTROLLER__PID_HPP_
 #define AUTOWARE__PID_LONGITUDINAL_CONTROLLER__PID_HPP_
 
+#include <algorithm>
 #include <vector>
 
 namespace autoware::motion::control::pid_longitudinal_controller
@@ -63,6 +64,17 @@ public:
    * @brief reset this PID to its initial state
    */
   void reset();
+
+  double limitFeedback(const double value) const
+  {
+    return std::clamp(value, m_params.min_ret, m_params.max_ret);
+  }
+
+  /// Release drive effort without discarding braking effort or derivative history.
+  void releasePositiveIntegral()
+  {
+    if (m_error_integral > 0.0) m_error_integral = 0.0;
+  }
 
 private:
   // PID parameters

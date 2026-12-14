@@ -13,6 +13,7 @@
 //  limitations under the License.
 
 #include "autoware_raw_vehicle_cmd_converter/node.hpp"
+#include "autoware_raw_vehicle_cmd_converter/forward_pedal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -445,6 +446,11 @@ double RawVehicleCommandConverterNode::limitStartupThrottle(
   }
   const double elapsed = std::chrono::duration<double>(steady_now - *startup_begin_).count();
   const double progress = std::min(elapsed / startup_throttle_duration_, 1.0);
+  if (gear_command_->command == GearCommand::DRIVE) {
+    return c_car::forwardPedal(
+      request, velocity.x, speed, target, control.longitudinal.acceleration,
+      startup_throttle_limit_, max_accel_cmd_, progress, elapsed, startup_vehicle_moved_);
+  }
   return std::min(request, startup_throttle_limit_ +
                            progress * std::max(0.0, request - startup_throttle_limit_));
 }
