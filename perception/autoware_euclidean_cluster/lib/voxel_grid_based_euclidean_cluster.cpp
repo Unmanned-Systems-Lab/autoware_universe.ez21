@@ -1,3 +1,4 @@
+#include "cluster_pcl.hpp"
 // Copyright 2020 Tier IV, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -90,11 +91,16 @@ bool VoxelGridBasedEuclideanCluster::cluster(
     pointcloud_2d_ptr->push_back(point2d);
   }
 
+  // 4) Exact 3D connectivity on original PCL centroids; native fallback on error.
+  std::vector<pcl::PointIndices> cluster_indices;
+  const bool gpu_ok = cluster_gpu_pcl(*pointcloud_2d_ptr, tolerance_, max_cluster_size_, cluster_indices);
+  if (!gpu_ok) {
+    std::fprintf(stderr,"R82_CLUSTER CPU fallback\n");
   // 4) KD-tree + clustering
   pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
   tree->setInputCloud(pointcloud_2d_ptr);
   // Perform clustering using EuclideanClusterExtraction
-  std::vector<pcl::PointIndices> cluster_indices;
+  cluster_indices.clear();
   pcl::EuclideanClusterExtraction<pcl::PointXYZ> pcl_euclidean_cluster;
   pcl_euclidean_cluster.setClusterTolerance(tolerance_);
   pcl_euclidean_cluster.setMinClusterSize(1);
@@ -103,6 +109,12 @@ bool VoxelGridBasedEuclideanCluster::cluster(
   pcl_euclidean_cluster.setInputCloud(pointcloud_2d_ptr);
   pcl_euclidean_cluster.extract(cluster_indices);
 
+
+  }
+  if (std::getenv("R82_CLUSTER_AUDIT")) {
+    std::fprintf(stderr,"R82_CLUSTER %d.%09u n=%zu clusters=%zu gpu=%d\n",
+      pointcloud_msg->header.stamp.sec,pointcloud_msg->header.stamp.nanosec,pointcloud_2d_ptr->size(),cluster_indices.size(),int(gpu_ok));
+  }
   // 5) Buffer preparation
   // Map to store the mapping between voxel grid indices and their corresponding cluster indices
   std::unordered_map</* voxel grid index */ int, /* cluster index */ int> voxel_to_cluster_map;

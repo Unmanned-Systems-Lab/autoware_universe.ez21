@@ -2219,7 +2219,8 @@ void updateRoadShoulderDistance(
   auto tmp_path = data.reference_path;
   tmp_path.left_bound = data.left_bound;
   tmp_path.right_bound = data.right_bound;
-  utils::extractObstaclesFromDrivableArea(tmp_path, extract_obstacles);
+  // This is a scratch path for measuring the shoulder, not a publishable output.
+  utils::clipDrivableBoundsUnchecked(tmp_path, extract_obstacles);
 
   data.left_bound = tmp_path.left_bound;
   data.right_bound = tmp_path.right_bound;

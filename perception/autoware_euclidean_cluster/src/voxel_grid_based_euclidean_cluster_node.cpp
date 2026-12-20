@@ -43,6 +43,11 @@ VoxelGridBasedEuclideanClusterNode::VoxelGridBasedEuclideanClusterNode(
     max_points_per_voxel_in_large_cluster, max_voxel_cluster_for_output);
 
   using std::placeholders::_1;
+  if (state82_.enabled) {
+    odom82_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/kinematic_state", rclcpp::QoS(60).best_effort(),
+      [this](nav_msgs::msg::Odometry::ConstSharedPtr m) {state82_.push(*m);});
+  }
   pointcloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
     "input", rclcpp::SensorDataQoS().keep_last(1),
     std::bind(&VoxelGridBasedEuclideanClusterNode::onPointCloud, this, _1));
@@ -71,6 +76,7 @@ void VoxelGridBasedEuclideanClusterNode::onPointCloud(
   tier4_perception_msgs::msg::DetectedObjectsWithFeature output;
 
   cluster_->cluster(input_msg, output);
+  if (state82_.enabled) state82_.run(output);
   cluster_pub_->publish(output);
 
   // build debug msg

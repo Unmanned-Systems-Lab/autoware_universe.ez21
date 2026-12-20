@@ -13,12 +13,20 @@
 // limitations under the License.
 
 #include "autoware/behavior_path_static_obstacle_avoidance_module/manager.hpp"
+#include "native_shape85.hpp"
 
 #include "autoware/behavior_path_static_obstacle_avoidance_module/parameter_helper.hpp"
 #include "autoware_utils/ros/parameter.hpp"
 #include "autoware_utils/ros/update_param.hpp"
 
 #include <rclcpp/rclcpp.hpp>
+#include "autoware/behavior_path_planner_common/utils/utils.hpp"
+#include <autoware_perception_msgs/msg/predicted_objects.hpp>
+#include <tf2/utils.h>
+#include <cmath>
+#include <thread>
+#include <atomic>
+#include <chrono>
 
 #include <memory>
 #include <string>
@@ -26,6 +34,88 @@
 
 namespace autoware::behavior_path_planner
 {
+// The manager owns one reader for all instances. It receives the same
+// remapped input as the BPP. No planner state or ROS service is touched by it.
+class NativeObservationReader
+{
+  using Objects = autoware_perception_msgs::msg::PredictedObjects;
+  rclcpp::CallbackGroup::SharedPtr group_;
+  rclcpp::Subscription<Objects>::SharedPtr sub_;
+  using Odom100 = nav_msgs::msg::Odometry;
+  rclcpp::Subscription<Odom100>::SharedPtr odom100_;
+  using Final87 = autoware_planning_msgs::msg::Trajectory;
+  rclcpp::Subscription<Final87>::SharedPtr prior_;
+  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
+  std::atomic_bool done_{false};
+  std::thread thread_;
+public:
+  NativeObservationReader(rclcpp::Node & node, std::shared_ptr<native_clip::ReceiptHistory> history)
+  {
+    group_ = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = group_;
+    options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+    auto clock = node.get_clock();
+    odom100_=node.create_subscription<Odom100>(
+      "~/input/odometry", rclcpp::QoS(1).best_effort(),
+      [history,clock](Odom100::ConstSharedPtr p) {
+        history->observe100(std::move(p),clock->now().nanoseconds());
+      }, options);
+    RCLCPP_INFO(node.get_logger(),"R100 independent odometry: %s",odom100_->get_topic_name());
+    prior_=node.create_subscription<Final87>("/planning/trajectory",
+      rclcpp::QoS(1).best_effort(), [history, clock](Final87::ConstSharedPtr msg) {
+        history->final87(msg,clock->now().nanoseconds());
+      },options);
+    RCLCPP_INFO(node.get_logger(),"C-Car R87 prior final trajectory (read-only): %s",
+      prior_->get_topic_name());
+    sub_ = node.create_subscription<Objects>(
+      "~/input/perception", rclcpp::QoS(4).best_effort(),
+      [history, clock](Objects::ConstSharedPtr msg) {
+        const auto now = clock->now().nanoseconds();
+        std::vector<native_clip::Reading> frame;
+        frame.reserve(msg->objects.size());
+        for (const auto & obj : msg->objects) {
+          if (obj.classification.empty()) continue;
+          const auto & p = obj.kinematics.initial_pose_with_covariance.pose.position;
+          const auto dim = native_clip::reviewSize(obj.shape);
+          const auto & q=obj.kinematics.initial_pose_with_covariance.pose.orientation;
+          const auto & v=obj.kinematics.initial_twist_with_covariance.twist.linear;
+          const double norm=q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w;
+          const bool valid=std::isfinite(norm) && std::abs(norm-1.0)<.01;
+          frame.push_back({obj.object_id.uuid, p.x, p.y, dim.x, dim.y,
+            static_cast<uint8_t>(utils::getHighestProbLabel(obj.classification)), obj.shape.type,
+            valid ? tf2::getYaw(q) : 0., valid ? std::hypot(v.x,v.y) : -1.,dim.z,
+            autoware_perception_msgs::msg::PredictedObject::ConstSharedPtr(msg,&obj),
+            rclcpp::Time(msg->header.stamp).nanoseconds()});
+        }
+        history->receive(rclcpp::Time(msg->header.stamp).nanoseconds(), now, frame,
+          msg->header.frame_id == "map",msg);
+      }, options);
+    rclcpp::ExecutorOptions exec_options;
+    const auto context = node.get_node_base_interface()->get_context();
+    exec_options.context = context;
+    executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(exec_options);
+    executor_->add_callback_group(group_, node.get_node_base_interface());
+    const auto logger = node.get_logger();
+    thread_ = std::thread([this, context, logger, history]() {
+      try {
+        while (!done_.load() && rclcpp::ok(context)) {
+          executor_->spin_once(std::chrono::milliseconds(25));
+        }
+      } catch (const std::exception & e) {
+        history->clear();
+        if (rclcpp::ok(context)) RCLCPP_ERROR(logger, "native observation reader stopped: %s", e.what());
+      }
+    });
+    RCLCPP_INFO(logger, "native passage r63 independent receipt topic=%s", sub_->get_topic_name());
+  }
+  ~NativeObservationReader()
+  {
+    done_.store(true);
+    if (thread_.joinable()) thread_.join();
+  }
+};
+
 void StaticObstacleAvoidanceModuleManager::init(rclcpp::Node * node)
 {
   using autoware_perception_msgs::msg::ObjectClassification;
@@ -37,6 +127,10 @@ void StaticObstacleAvoidanceModuleManager::init(rclcpp::Node * node)
   auto p = getParameter(node);
 
   parameters_ = std::make_shared<AvoidanceParameters>(p);
+  if (p.path_generation_method == "optimization_base") {
+    receipts_ = std::make_shared<native_clip::ReceiptHistory>();
+    reader_ = std::make_shared<NativeObservationReader>(*node, receipts_);
+  }
 }
 
 void StaticObstacleAvoidanceModuleManager::updateModuleParams(

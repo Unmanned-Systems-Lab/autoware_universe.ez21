@@ -25,6 +25,7 @@
 #include <tier4_perception_msgs/msg/detected_objects_with_feature.hpp>
 
 #include <memory>
+#include "split.hpp"
 
 namespace autoware::euclidean_cluster
 {
@@ -34,6 +35,8 @@ public:
   explicit VoxelGridBasedEuclideanClusterNode(const rclcpp::NodeOptions & options);
 
 private:
+  r82::SplitState state82_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom82_;
   void onPointCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr input_msg);
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_sub_;

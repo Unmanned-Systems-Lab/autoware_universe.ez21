@@ -1,3 +1,4 @@
+#include "site99.hpp"
 // Copyright 2023 TIER IV, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +29,9 @@
 #include <rclcpp/node.hpp>
 #include <rclcpp/time.hpp>
 
+#include "autoware/behavior_path_static_obstacle_avoidance_module/clip_history.hpp"
+#include "receipt_history.hpp"
+#include "canopy98.hpp"
 #include <limits>
 #include <memory>
 #include <set>
@@ -51,6 +55,11 @@ public:
     std::unordered_map<std::string, std::shared_ptr<ObjectsOfInterestMarkerInterface>> &
       objects_of_interest_marker_interface_ptr_map,
     const std::shared_ptr<PlanningFactorInterface> & planning_factor_interface);
+
+  void setReceiptHistory(const std::shared_ptr<native_clip::ReceiptHistory> & history)
+  {
+    receipts_ = history;
+  }
 
   CandidateOutput planCandidate() const override;
   BehaviorModuleOutput plan() override;
@@ -78,6 +87,7 @@ private:
    *         it will return AvoidanceState::CANCEL when all obstacles have gone.
    *         it will return AvoidanceState::SUCCEEDED when the ego avoid all obstacles.
    */
+  bool needsNativeClip(const AvoidancePlanningData & data) const;
   AvoidanceState getCurrentModuleState(const AvoidancePlanningData & data) const;
 
   bool canTransitSuccessState() override;
@@ -532,6 +542,67 @@ private:
   UUID candidate_uuid_;
 
   ObjectDataArray clip_objects_;
+  std::unordered_map<std::string, native_clip::History> clip_history_;
+  std::string clip_route_;
+  canopy98::Memory canopy98_;
+  void reviewOverhead98(const AvoidancePlanningData & data);
+  std::shared_ptr<native_clip::ReceiptHistory> receipts_;
+  std::set<std::string> current_native_targets_;
+  std::unordered_map<std::string, std::pair<std::string, int64_t>> denial_log_;
+  ObjectDataArray confirmed_clips_;
+  // A geometrical constraint on the current route, never a synthetic perception object.
+  struct Passage
+  {
+    std::string id;
+    DrivableAreaInfo::Obstacle constraint;
+    // Never replace this physical anchor with the output of a previous association.
+    DrivableAreaInfo::Obstacle observed;
+    std::string last_track;
+    uint8_t label, shape;
+    int64_t last_seen_ns;
+    // Independent evidence per physical site, never per tracking ID.
+    int64_t grid92{0}, objects92{0}, start92{0}, retreat92{0};
+    unsigned clear92{0};
+    double offset92{0.0}, yaw92{0.0};
+    double bank_margin94{0.};
+    bool stopped_site93{false};
+    double x93{0.0}, y93{0.0}, heading93{0.0};
+    native_clip::Site99 site99{};
+    bool matches(const std::string & key) const { return key == id || key == last_track; }
+  };
+  std::vector<Passage> passages_;
+  // A tracker ID may move to a second, physically separate, forward site.
+  bool coversSite91(const Passage & p, const ObjectData & o) const;
+  // A one-cycle scene completion can otherwise erase an already applied
+  // constraint before a moving track settles at its new site. Never a lock.
+  struct AppliedBank91 {
+    ObjectData sample;
+    DrivableAreaInfo::Obstacle bank;
+    int64_t seen;
+  };
+  std::vector<AppliedBank91> provisional91_;
+  void bridge91(BehaviorModuleOutput & output);
+  struct RecentSite92 {
+    double x, y;
+    bool left;
+    int64_t released;
+  };
+  std::vector<RecentSite92> recent92_;
+  struct StableSite92 {
+    double x, y, height;
+    int64_t first, last;
+  };
+  std::unordered_map<std::string, StableSite92> observed92_;
+  void releasePassedClips();
+  void checkVacancy92(Passage & p);
+  void retireSiteCache92(const Passage & p);
+  bool oppositeSite92(const ObjectData & o, const bool left) const;
+  void associatePassages(const AvoidancePlanningData & data, const ObjectDataArray & fresh);
+  void retainAppliedClips(const PathWithLaneId & path, const PathWithLaneId * base94, DrivableAreaInfo * banks94);
+  void includePassages(DrivableAreaInfo & current, bool own95=false) const;
+  bool waiting_for_clip_ = false;
+  void refreshNativeClips(const AvoidancePlanningData & data, const ObjectDataArray & fresh);
+  void checkNativeBounds(BehaviorModuleOutput & output, DrivableAreaInfo & current);
 
   // TODO(Satoshi OTA) create detected object manager.
   ObjectDataArray stored_objects_;

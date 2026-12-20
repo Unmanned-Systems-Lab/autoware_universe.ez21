@@ -39,14 +39,18 @@ public:
 
   std::unique_ptr<SceneModuleInterface> createNewSceneModuleInstance() override
   {
-    return std::make_unique<StaticObstacleAvoidanceModule>(
+    auto module = std::make_unique<StaticObstacleAvoidanceModule>(
       name_, *node_, parameters_, rtc_interface_ptr_map_,
       objects_of_interest_marker_interface_ptr_map_, planning_factor_interface_);
+    module->setReceiptHistory(receipts_);
+    return module;
   }
 
   void updateModuleParams(const std::vector<rclcpp::Parameter> & parameters) override;
 
 private:
+  std::shared_ptr<native_clip::ReceiptHistory> receipts_;
+  std::shared_ptr<class NativeObservationReader> reader_;
   std::shared_ptr<AvoidanceParameters> parameters_;
 };
 

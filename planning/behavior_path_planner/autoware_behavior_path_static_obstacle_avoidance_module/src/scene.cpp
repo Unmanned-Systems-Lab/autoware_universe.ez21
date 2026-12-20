@@ -32,6 +32,7 @@
 #include <boost/geometry/algorithms/correct.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -90,6 +91,39 @@ StaticObstacleAvoidanceModule::StaticObstacleAvoidanceModule(
 {
 }
 
+// In optimization mode the shift generator does not execute the maneuver.
+// A previous object can end the shift scan before it reaches the next one.
+// Continue the regular boundary checks for a real, filtered target that the
+// native hard-margin test says requires avoidance. This requests processing
+// only: no change to is_avoidable, approval, stop targets or path velocity.
+bool StaticObstacleAvoidanceModule::needsNativeClip(const AvoidancePlanningData & data) const
+{
+  if (passages_.empty() || parameters_->path_generation_method != "optimization_base") return false;
+  // Scope this extra request to the existing front-bumper commitment zone.
+  // Far objects still go through the normal planner and obstacle stop module.
+  const auto ahead = 8.0 + planner_data_->parameters.vehicle_info.max_longitudinal_offset_m;
+  for (const auto & o : data.target_objects) {
+    // A definite native refusal wins. Handle only a target that the previous
+    // shift scan never classified while carrying the earlier passage.
+    if (o.info != ObjectInfo::NONE) continue;
+    if (!(o.longitudinal > 0.0 && o.longitudinal <= ahead) || !std::isfinite(o.longitudinal) ||
+        !o.avoid_margin || !std::isfinite(*o.avoid_margin) || *o.avoid_margin <= 0.0 ||
+        o.envelope_poly.outer().size() < 4) continue;
+    const auto id = to_hex_string(o.object.object_id);
+    if (!current_native_targets_.count(id) ||
+        std::any_of(passages_.begin(), passages_.end(), [&](const auto & p) {return coversSite91(p, o);}))
+      continue;
+    if (!o.avoid_required || std::none_of(clip_objects_.begin(), clip_objects_.end(),
+        [&](const auto & c) {return c.object.object_id == o.object.object_id;})) continue;
+    RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 1000,
+      "native passage check id=%s reason=filtered_target_requires_clip shift_info=%d "
+      "avoidable=%d station=%.2f time=%.3f", id.c_str(), static_cast<int>(o.info),
+      static_cast<int>(o.is_avoidable), o.longitudinal, clock_->now().seconds());
+    return true;
+  }
+  return false;
+}
+
 bool StaticObstacleAvoidanceModule::isExecutionRequested() const
 {
   RCLCPP_DEBUG(getLogger(), "AVOIDANCE isExecutionRequested");
@@ -98,7 +132,7 @@ bool StaticObstacleAvoidanceModule::isExecutionRequested() const
   updateMarker(BehaviorModuleOutput{}, avoid_data_, path_shifter_, debug_data_);
 
   // there is object that should be avoid. return true.
-  if (!!avoid_data_.stop_target_object) {
+  if (!passages_.empty() || !recent92_.empty() || !!avoid_data_.stop_target_object) {
     return true;
   }
 
@@ -131,7 +165,7 @@ AvoidanceState StaticObstacleAvoidanceModule::getCurrentModuleState(
     data.target_objects.begin(), data.target_objects.end(),
     [this](const auto & o) { return !helper_->isAbsolutelyNotAvoidable(o); });
 
-  if (has_avoidance_target) {
+  if (has_avoidance_target || needsNativeClip(data)) {
     return AvoidanceState::RUNNING;
   }
 
@@ -198,7 +232,9 @@ bool StaticObstacleAvoidanceModule::canTransitSuccessState()
     }
   }
 
-  return data.state == AvoidanceState::CANCEL || data.state == AvoidanceState::SUCCEEDED;
+  // An inactive avoidance target must not terminate an outstanding geometric constraint.
+  return passages_.empty() && recent92_.empty() &&
+    (data.state == AvoidanceState::CANCEL || data.state == AvoidanceState::SUCCEEDED);
 }
 
 void StaticObstacleAvoidanceModule::fillFundamentalData(
@@ -265,6 +301,21 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
           lanelet, planner_data_, "same_direction_lane"));
     });
 
+  // The optimization-based planner clips its final corridor after static expansion.
+  // Use the same offsets and skipped edge types for the temporary feasibility bounds.
+  // Leave data.drivable_lanes unchanged so PlannerManager expands the output only once.
+  const auto feasibility_lanes = [&](const auto & lanes) {
+    auto path_copy = getPreviousModuleOutput().path;
+    auto clipped = utils::cutOverlappedLanes(path_copy, lanes);
+    if (parameters_->path_generation_method != "optimization_base") {
+      return clipped;
+    }
+    const auto & expansion = planner_data_->drivable_area_expansion_parameters;
+    return utils::expandLanelets(
+      clipped, expansion.drivable_area_left_bound_offset, expansion.drivable_area_right_bound_offset,
+      expansion.drivable_area_types_to_skip);
+  };
+
   // calc drivable bound
   const auto use_left_side_hatched_road_marking_area = [&]() {
     if (!not_use_adjacent_lane) {
@@ -280,8 +331,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   }();
 
   {
-    auto tmp_path = getPreviousModuleOutput().path;
-    const auto shorten_lanes = utils::cutOverlappedLanes(tmp_path, data.drivable_lanes);
+    const auto shorten_lanes = feasibility_lanes(data.drivable_lanes);
     data.left_bound = utils::calcBound(
       getPreviousModuleOutput().path, planner_data_, shorten_lanes,
       use_left_side_hatched_road_marking_area, parameters_->use_intersection_areas,
@@ -293,9 +343,7 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   }
 
   if (parameters_->policy_detection_reliability == "not_enough") {
-    auto tmp_path = getPreviousModuleOutput().path;
-    const auto shorten_lanes =
-      utils::cutOverlappedLanes(tmp_path, data.drivable_lanes_same_direction);
+    const auto shorten_lanes = feasibility_lanes(data.drivable_lanes_same_direction);
     data.left_bound_same_direction = utils::calcBound(
       getPreviousModuleOutput().path, planner_data_, shorten_lanes,
       use_left_side_hatched_road_marking_area, parameters_->use_intersection_areas,
@@ -340,7 +388,33 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   data.to_start_point = utils::static_obstacle_avoidance::calcDistanceToAvoidStartLine(
     data.current_lanelets, parameters_, data.distance_to_red_traffic_light);
 
+  if (parameters_->path_generation_method == "optimization_base") {
+    const auto & handler87 = planner_data_->route_handler;
+    const auto route = to_hex_string(handler87->getRouteUuid()) + "/" +
+      std::to_string(rclcpp::Time(handler87->getRouteHeader().stamp).nanoseconds());
+    const bool changed87 = receipts_ && receipts_->bind87(
+      route, handler87->getLaneletMapPtr(), clock_->now().nanoseconds());
+    if (changed87 || route != clip_route_) {
+      denial_log_.clear();
+      current_native_targets_.clear();
+      clip_route_ = route;
+      canopy98_.clear();
+      provisional91_.clear();
+      passages_.clear(); recent92_.clear(); observed92_.clear();
+      clip_history_.clear();
+      confirmed_clips_.clear();
+      clip_objects_.clear();
+      stored_objects_.clear();
+      stopped_objects_.clear();
+      unknown_type_object_first_seen_time_map_.clear();
+      waiting_for_clip_ = false;
+    }
+  }
+
+  if (!passages_.empty() || !recent92_.empty()) releasePassedClips();
+
   // filter only for the latest detected objects.
+  reviewOverhead98(data);
   fillAvoidanceTargetObjects(data, debug);
 
   auto current_target_objects_snapshot = data.target_objects;
@@ -354,6 +428,26 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   // once an object filtered for boundary clipping, this module keeps the information until the end
   // of execution.
   utils::static_obstacle_avoidance::updateClipObject(clip_objects_, data);
+  // R86: never carve a new static passage around an observed moving track.
+  // Do not filter the native obstacle list, remove locked corridors or change
+  // the original velocity planner. A true stationary object can be reconsidered.
+  if (parameters_->path_generation_method=="optimization_base" && receipts_) {
+    const auto defer_motion=[&](const auto & o){
+      if(!receipts_->recentlyMoving(o.object.object_id.uuid))return false;
+      const auto id=to_hex_string(o.object.object_id);
+      if(std::any_of(passages_.begin(),passages_.end(),[&](const auto & p){return p.matches(id);}))return false;
+      RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 500,
+        "r86 moving target kept for obstacle_stop id=%s time=%.3f",id.c_str(),clock_->now().seconds());
+      return true;
+    };
+    clip_objects_.erase(std::remove_if(clip_objects_.begin(),clip_objects_.end(),defer_motion),clip_objects_.end());
+    for(auto & o:data.target_objects)if(defer_motion(o))o.is_clip_target=false;
+  }
+
+  if (parameters_->path_generation_method == "optimization_base") {
+    refreshNativeClips(data, current_target_objects_snapshot);
+    if (!passages_.empty()) associatePassages(data, current_target_objects_snapshot);
+  }
 
   // calculate various data for each target objects.
   fillAvoidanceTargetData(data.target_objects);
@@ -370,6 +464,105 @@ void StaticObstacleAvoidanceModule::fillFundamentalData(
   // set base path
   path_shifter_.setPath(data.reference_path);
 }
+
+// R98: update only the static clip candidates. Keep the world model, MVP,
+// previous valid low-object locks and all collision checks untouched.
+void StaticObstacleAvoidanceModule::reviewOverhead98(const AvoidancePlanningData & data)
+{
+  auto & mem=canopy98_;
+  mem.omit.clear();
+  const auto & frame=planner_data_->dynamic_object;
+  const auto & od=planner_data_->self_odometry;
+  // extendBackwardLength() creates a new path from raw lane points and
+  // drops its header. Confirm the authoritative frame via the route and
+  // localization; reject any explicit mismatch, even on a copied path.
+  const auto & hdr=data.reference_path.header.frame_id;
+  const auto & upstream=getPreviousModuleOutput().path.header.frame_id;
+  const auto & route=planner_data_->route_handler->getRouteHeader().frame_id;
+  const auto & frame98=data.reference_path_rough.header.frame_id;
+  if(std::getenv("CCAR98_TRACE") && frame && od)
+    RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 3000, "R98 frame path='%s' rough='%s' prior='%s' objects='%s' odom='%s' route='%s' roof=%.3f",
+      hdr.c_str(),frame98.c_str(),upstream.c_str(),frame->header.frame_id.c_str(),od->header.frame_id.c_str(),route.c_str(),
+      planner_data_->parameters.vehicle_info.vehicle_height_m);
+  if (parameters_->path_generation_method!="optimization_base" || !frame || !od ||
+      !receipts_ || frame->header.frame_id!="map" || od->header.frame_id!="map" || route!="map" ||
+      (!hdr.empty() && hdr!="map") || (!upstream.empty() && upstream!="map") ||
+      (!frame98.empty() && frame98!="map")) {
+    mem.clear();return;
+  }
+  const int64_t now=clock_->now().nanoseconds();
+  const int64_t ns=rclcpp::Time(frame->header.stamp).nanoseconds();
+  const int64_t pose_ns=rclcpp::Time(od->header.stamp).nanoseconds();
+  if(ns<=0 || ns<mem.last || ns>now || now-ns>native_clip::ReceiptHistory::max_age_ns ||
+    pose_ns<=0 || pose_ns>now || now-pose_ns>200000000LL){
+    mem.clear();return;
+  }
+  const bool fresh=mem.last!=ns;
+  mem.last=ns;
+  const auto & path=data.reference_path.points;
+  const double roof=planner_data_->parameters.vehicle_info.vehicle_height_m;
+  const auto high=[&](const auto & o,canopy98::Profile & q) {
+    const auto & shape=o.shape;
+    const auto & pos=o.kinematics.initial_pose_with_covariance.pose.position;
+    const auto & vel=o.kinematics.initial_twist_with_covariance.twist.linear;
+    if(o.classification.empty() || shape.type!=shape.POLYGON || shape.footprint.points.size()<3 ||
+        !std::all_of(o.classification.begin(),o.classification.end(),[](const auto & c){return c.label==c.UNKNOWN;}) ||
+        !(shape.dimensions.z>0.) || !std::isfinite(shape.dimensions.z+pos.x+pos.y+pos.z) ||
+        !(std::hypot(vel.x,vel.y)<=.28) ||
+        std::none_of(o.object_id.uuid.begin(),o.object_id.uuid.end(),[](auto x){return x!=0;}))return false;
+    q.x=pos.x; q.y=pos.y;q.z=pos.z-.5*shape.dimensions.z; q.radius=0.;
+    for(const auto & p:shape.footprint.points){
+      if(!std::isfinite(p.x+p.y+p.z))return false;
+      q.radius=std::max(q.radius,std::hypot(double(p.x),double(p.y)));
+    }
+    return canopy98::overhead(path,roof,q);
+  };
+  std::unordered_map<std::string,unsigned> counts;
+  for(const auto & o:frame->objects)++counts[to_hex_string(o.object_id)];
+  std::unordered_set<std::string> seen;
+  size_t selected98=0;
+  for(const auto & o:frame->objects){
+    const auto id=to_hex_string(o.object_id);
+    canopy98::Profile sample;
+    if(counts[id]!=1 || !high(o,sample) || receipts_->recentlyMoving(o.object_id.uuid))continue;
+    seen.insert(id);++selected98;
+    auto & h=mem.tracks[id];
+    if(!h.observe(ns,sample))continue;
+    // A low lock must never be displaced by a transient high return under its ID.
+    if(std::any_of(passages_.begin(),passages_.end(),[&](const auto & p){return p.matches(id);}))continue;
+    const auto same=[&](const ObjectData & a){return to_hex_string(a.object.object_id)==id;};
+    const auto discard=[&](const ObjectData & a){
+      canopy98::Profile old;
+      return same(a) && high(a.object,old) && std::hypot(old.x-sample.x,old.y-sample.y)<=1.5;
+    };
+    bool protect=false;
+    for (const auto * c:{&clip_objects_,&confirmed_clips_,&stored_objects_,&stopped_objects_})
+      if(std::any_of(c->begin(),c->end(),[&](const ObjectData & a){return same(a)&&!discard(a);}))protect=true;
+    for(const auto & b:provisional91_)if(same(b.sample)&&!discard(b.sample))protect=true;
+    if(protect)continue;
+    size_t removed=0;
+    for(auto * c:{&clip_objects_,&confirmed_clips_,&stored_objects_,&stopped_objects_}){
+      const auto n=c->size();
+      c->erase(std::remove_if(c->begin(),c->end(),discard),c->end());removed+=n-c->size();
+    }
+    const auto n=provisional91_.size();
+    provisional91_.erase(std::remove_if(provisional91_.begin(),provisional91_.end(),
+      [&](const auto & b){return discard(b.sample);}),provisional91_.end());
+    removed+=n-provisional91_.size();
+    clip_history_.erase(id);denial_log_.erase(id);unknown_type_object_first_seen_time_map_.erase(id);
+    mem.omit.insert(id);
+    if(removed || (fresh && h.n==3u))RCLCPP_DEBUG(getLogger(),
+       "R98 %s id=%s source=%ld n=%u bottom=%.3f road=%.3f above=%.3f floor=%.3f removed=%zu",
+       removed?"purge":"skip",id.c_str(),long(ns),h.n,sample.z,sample.road,sample.z-sample.road,sample.floor,removed);
+  }
+  if (std::getenv("CCAR98_TRACE"))
+    RCLCPP_INFO_THROTTLE(getLogger(), *clock_, 1000, "R98 candidates ns=%ld measured=%zu high=%zu omitted=%zu locks=%zu",
+     long(ns),counts.size(),selected98,mem.omit.size(),passages_.size());
+  for(auto it=mem.tracks.begin();it!=mem.tracks.end();){
+    if(seen.count(it->first)==0)it=mem.tracks.erase(it);else ++it;
+  }
+}
+
 
 void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
   AvoidancePlanningData & data, DebugData & debug) const
@@ -399,6 +592,7 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
     data, parameters_, forward_detection_range + MARGIN, debug);
 
   for (const auto & object : object_outside_target_lane.objects) {
+    if(canopy98_.omit.count(to_hex_string(object.object_id)))continue;
     ObjectData other_object = createObjectData(data, object);
     other_object.info = ObjectInfo::OUT_OF_TARGET_AREA;
     data.other_objects.push_back(other_object);
@@ -406,6 +600,7 @@ void StaticObstacleAvoidanceModule::fillAvoidanceTargetObjects(
 
   ObjectDataArray objects;
   for (const auto & object : object_within_target_lane.objects) {
+    if(canopy98_.omit.count(to_hex_string(object.object_id)))continue;
     objects.push_back(createObjectData(data, object));
   }
 
@@ -1151,12 +1346,48 @@ BehaviorModuleOutput StaticObstacleAvoidanceModule::plan()
 
   if (data.state == AvoidanceState::SUCCEEDED) {
     removeRegisteredShiftLines(State::SUCCEEDED);
-    return getPreviousModuleOutput();
+    auto output = getPreviousModuleOutput();
+    // Keep exactly the upstream path/velocity, as on the ordinary completion branch.
+    // Carry the applied polygons through final boundary clipping, without turning
+    // old, unrelated candidates into active avoidance requests. A new avoidance
+    // target still enters the normal RUNNING branch with its live safety checks.
+    if (!passages_.empty()) {
+      includePassages(output.drivable_area_info);
+      bridge91(output);
+      // SUCCEEDED normally ends a scene and clears temporary clips. Keeping a
+      // passage alive must not resurrect an unrelated, already retired target
+      // when the next avoidance starts. Preserve held clips and every target
+      // still tracked by native filtering, including lost-target compensation.
+      const auto retired = [&](const ObjectData & obj) {
+        const auto & uuid = obj.object.object_id;
+        const auto id = to_hex_string(uuid);
+        if (std::any_of(passages_.begin(), passages_.end(),
+            [&](const auto & p) {return p.matches(id);})) return false;
+        if (std::any_of(data.target_objects.begin(), data.target_objects.end(),
+            [&](const auto & p) {return p.object.object_id == uuid;})) return false;
+        const auto i = clip_history_.find(id);
+        if (i != clip_history_.end() && i->second.pending) {
+          RCLCPP_INFO(getLogger(), "native clip retired id=%s reason=scene_complete_non_target time=%.3f",
+            id.c_str(), clock_->now().seconds());
+        }
+        clip_history_.erase(id);
+        denial_log_.erase(id);
+        return true;
+      };
+      clip_objects_.erase(
+        std::remove_if(clip_objects_.begin(), clip_objects_.end(), retired), clip_objects_.end());
+      RCLCPP_INFO_THROTTLE(
+        getLogger(), *clock_, 1000, "native passage carried on upstream path id=%s",
+        passages_.front().id.c_str());
+    }
+    return output;
   }
 
   if (data.state == AvoidanceState::CANCEL) {
     removeRegisteredShiftLines(State::FAILED);
-    return getPreviousModuleOutput();
+    auto output = getPreviousModuleOutput();
+    if (!passages_.empty()) includePassages(output.drivable_area_info);
+    return output;
   }
 
   if (data.yield_required) {
@@ -1243,12 +1474,16 @@ BehaviorModuleOutput StaticObstacleAvoidanceModule::plan()
       parameters_->path_generation_method == "both") {
       current_drivable_area_info.obstacles =
         utils::static_obstacle_avoidance::generateObstaclePolygonsForDrivableArea(
-          clip_objects_, parameters_, planner_data_->parameters.vehicle_width / 2.0);
+          clip_objects_, parameters_, planner_data_->parameters.vehicle_width);
+      includePassages(current_drivable_area_info,true);
     }
 
     output.drivable_area_info = utils::combineDrivableAreaInfo(
       current_drivable_area_info, getPreviousModuleOutput().drivable_area_info);
 
+    if (parameters_->path_generation_method == "optimization_base") {
+      checkNativeBounds(output, current_drivable_area_info);
+    }
     setDrivableLanes(output.drivable_area_info.drivable_lanes);
   }
 
@@ -1693,6 +1928,17 @@ void StaticObstacleAvoidanceModule::processOnEntry()
 
 void StaticObstacleAvoidanceModule::processOnExit()
 {
+  canopy98_.clear();
+  if (parameters_->path_generation_method == "optimization_base") {
+    passages_.clear(); recent92_.clear(); observed92_.clear();
+    provisional91_.clear();
+    denial_log_.clear();
+    current_native_targets_.clear();
+    clip_history_.clear();
+    confirmed_clips_.clear();
+    clip_objects_.clear();
+    waiting_for_clip_ = false;
+  }
   initVariables();
   initRTCStatus();
 }

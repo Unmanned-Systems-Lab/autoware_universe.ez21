@@ -711,8 +711,37 @@ void MPTOptimizer::updateFixedPoint(std::vector<ReferencePoint> & ref_points) co
   }
 
   // replace the front pose and curvature with previous reference points
-  const auto idx = trajectory_utils::updateFrontPointForFix(
+  auto idx = trajectory_utils::updateFrontPointForFix(
     ref_points, *prev_ref_points_ptr_, mpt_param_.delta_arc_length, ego_nearest_param_);
+
+  // MPT96 offline study. The helper leaves the input untouched when the
+  // projected previous reference knot is even slightly ahead of the new
+  // first knot. That uninitialised solution is not a valid zero-offset fix.
+  // Accept only the same reference location/tangent with tiny sampling noise.
+  // Use the ordinary idx=0 / idx>0 paths below, with the current bounds and QP.
+  if (!idx) {
+    const auto & prev = *prev_ref_points_ptr_;
+    const auto & cur = ref_points.front();
+    const auto index = trajectory_utils::findEgoSegmentIndex(
+      prev, cur.pose, ego_nearest_param_);
+    const auto & knot = prev.at(index);
+    const double distance = autoware_utils::calc_distance2d(cur, knot);
+    const double angle = std::abs(std::remainder(cur.getYaw() - knot.getYaw(), 2.0 * M_PI));
+    const double lon = autoware::motion_utils::calcSignedArcLength(
+      ref_points, 0, knot.pose.position);
+    const auto & state = knot.optimized_kinematic_state;
+    const bool same_knot =
+      distance <= 0.05 && distance < mpt_param_.delta_arc_length &&
+      lon > 0.0 && lon <= 0.02 && angle <= 0.015 &&
+      std::isfinite(state.lat) && std::isfinite(state.yaw);
+    RCLCPP_INFO(
+      logger_, "mpt96 front match idx=%zu ds=%.9g dist=%.9g angle=%.9g lat=%.4f restore=%d",
+      index, lon, distance, angle, state.lat, static_cast<int>(same_knot));
+    if (same_knot) {
+      ref_points.front() = knot;
+      idx = index;
+    }
+  }
 
   // NOTE: memorize front point to be fixed before resampling
   const auto front_point = ref_points.front();

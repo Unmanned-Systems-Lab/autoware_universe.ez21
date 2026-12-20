@@ -15,6 +15,7 @@
 #include "autoware/multi_object_tracker/association/association.hpp"
 
 #include "autoware/multi_object_tracker/association/solver/gnn_solver.hpp"
+#include "autoware/multi_object_tracker/association/r85_lidar.hpp"
 #include "autoware/multi_object_tracker/object_model/shapes.hpp"
 #include "autoware/multi_object_tracker/object_model/types.hpp"
 
@@ -37,6 +38,28 @@ namespace autoware::multi_object_tracker
 {
 using autoware_utils_debug::ScopedTimeTrack;
 using Label = autoware_perception_msgs::msg::ObjectClassification;
+
+// Private geometry for association only. The measurement passed to update(),
+// the track shape and the footprint used for overlap tests remain unchanged.
+static double unknownAssociationGIoU(
+  const types::DynamicObject & tracked, const types::DynamicObject & measured,
+  const bool compatible_dimensions)
+{
+  using Shape = autoware_perception_msgs::msg::Shape;
+  if (
+    !compatible_dimensions ||
+    (tracked.shape.type == Shape::BOUNDING_BOX && measured.shape.type == Shape::BOUNDING_BOX)) {
+    return shapes::get2dGeneralizedIoU(tracked, measured);
+  }
+  types::DynamicObject tracked_box;
+  types::DynamicObject measured_box;
+  tracked_box.pose = tracked.pose;
+  measured_box.pose = measured.pose;
+  tracked_box.shape.type = measured_box.shape.type = Shape::BOUNDING_BOX;
+  tracked_box.shape.dimensions = tracked.shape.dimensions;
+  measured_box.shape.dimensions = measured.shape.dimensions;
+  return shapes::get2dGeneralizedIoU(tracked_box, measured_box);
+}
 
 DataAssociation::DataAssociation(const AssociatorConfig & config)
 : config_(config), score_threshold_(0.01)
@@ -156,6 +179,8 @@ Eigen::MatrixXd DataAssociation::calcScoreMatrix(
   tracked_objects.reserve(trackers.size());
   tracker_labels.reserve(trackers.size());
   tracker_types.reserve(trackers.size());
+  std::vector<types::DynamicObject> last_boxes(trackers.size());
+  std::vector<double> ages(trackers.size(),-1.0);
   // Build R-tree and store tracker data
   {
     size_t tracker_idx = 0;
@@ -168,6 +193,9 @@ Eigen::MatrixXd DataAssociation::calcScoreMatrix(
       tracked_objects.push_back(tracked_object);
       tracker_labels.push_back(tracker->getHighestProbLabel());
       tracker_types.push_back(tracker->getTrackerType());
+      if (tracker_labels.back()==Label::UNKNOWN &&
+          tracker->getTrackedObject(measurements.header.stamp,last_boxes[tracker_idx],tracker->getTotalMeasurementCount()>=2))
+        ages[tracker_idx]=tracker->getElapsedTimeFromLastUpdate(measurements.header.stamp);
 
       Point p(tracked_object.pose.position.x, tracked_object.pose.position.y);
       rtree_points.push_back(std::make_pair(p, tracker_idx));
@@ -234,6 +262,12 @@ Eigen::MatrixXd DataAssociation::calcScoreMatrix(
       double score = calculateScore(
         tracked_object, tracker_label, measurement_object, measurement_label,
         tracker_inverse_covariances[tracker_idx], has_significant_shape_change);
+      if (
+        score >= score_threshold_ && tracker_label == Label::UNKNOWN &&
+        measurement_label == Label::UNKNOWN &&
+        lidar::disjoint(last_boxes[tracker_idx], measurement_object, ages[tracker_idx])) {
+        score = INVALID_SCORE;
+      }
       score_matrix(tracker_idx, measurement_idx) = score;
 
       if (has_significant_shape_change) {
@@ -253,12 +287,34 @@ double DataAssociation::calculateScore(
   // when the tracker and measurements are unknown, use generalized IoU
   if (tracker_label == Label::UNKNOWN && measurement_label == Label::UNKNOWN) {
     const double & generalized_iou_threshold = config_.unknown_association_giou_threshold;
-    const double generalized_iou = shapes::get2dGeneralizedIoU(tracked_object, measurement_object);
+    const bool compatible_dimensions =
+      lidar::hasBoxDimensions(tracked_object.shape) && lidar::hasBoxDimensions(measurement_object.shape);
+    const double generalized_iou =
+      unknownAssociationGIoU(tracked_object, measurement_object, compatible_dimensions);
     if (generalized_iou < generalized_iou_threshold) {
       return INVALID_SCORE;
     }
     // rescale score to [0, 1]
-    return (generalized_iou - generalized_iou_threshold) / (1.0 - generalized_iou_threshold);
+    const double base = (generalized_iou - generalized_iou_threshold) / (1.0 - generalized_iou_threshold);
+    // R83. Re-rank competing UNKNOWN split detections only. Never rescue a
+    // rejected pair, remove a detection or alter the reported shape.
+    if (!(base >= score_threshold_)) return base;
+    const auto & a = tracked_object.shape;
+    const auto & b = measurement_object.shape;
+    if (!compatible_dimensions) return base;
+    const auto & u = a.dimensions;
+    const auto & v = b.dimensions;
+    if (!(u.x>0 && u.y>0 && u.z>0 && v.x>0 && v.y>0 && v.z>0)) return base;
+    const double la=std::max(u.x,u.y), lb=std::max(v.x,v.y);
+    if (std::max(la,lb) < 1.6) return base;
+    const double d = std::hypot(measurement_object.pose.position.x-tracked_object.pose.position.x,
+                                measurement_object.pose.position.y-tracked_object.pose.position.y);
+    const auto ratio = [](double x,double y){return std::min(x,y)/std::max(x,y);};
+    const double sigma = std::max(0.55,0.4+0.2*std::min(la,lb));
+    const double shape = std::sqrt(ratio(la,lb)*ratio(u.x*u.y,v.x*v.y));
+    const double penalty = (0.25+0.75/(1+(d/sigma)*(d/sigma))) *
+                           (0.15+0.85*shape)*(0.7+0.3*ratio(u.z,v.z));
+    return std::isfinite(penalty) ? std::max(score_threshold_,base*penalty) : base;
   }
 
   const double max_dist_sq = config_.max_dist_matrix(tracker_label, measurement_label);
@@ -308,7 +364,7 @@ double DataAssociation::calculateScore(
 
   // check if shape changes too much for vehicle labels
   if (iou_score < CHECK_GIOU_THRESHOLD && is_vehicle_tracker) {
-    // BEV‑area ratio
+    // BEV鈥慳rea ratio
     const double area_trk = tracked_object.area;
     const double area_ratio = std::max(area_trk, area_meas) / std::min(area_trk, area_meas);
 

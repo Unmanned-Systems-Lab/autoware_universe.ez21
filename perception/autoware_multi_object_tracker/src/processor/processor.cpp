@@ -14,6 +14,7 @@
 
 #include "processor.hpp"
 
+#include "autoware/multi_object_tracker/association/r85_lidar.hpp"
 #include "autoware/multi_object_tracker/object_model/object_model.hpp"
 #include "autoware/multi_object_tracker/object_model/shapes.hpp"
 #include "autoware/multi_object_tracker/object_model/types.hpp"
@@ -414,6 +415,10 @@ void TrackerProcessor::mergeOverlappedTracker(const rclcpp::Time & time)
     for (const auto & [p2, idx2] : nearby) {
       auto & data2 = valid_trackers[idx2];
       if (!data2.is_valid) continue;
+      if (
+        data1.is_unknown && data2.is_unknown && lidar::disjoint(data1.object, data2.object, 0.0)) {
+        continue;
+      }
 
       if (
         canMergeOverlappedTarget(*data2.tracker, *data1.tracker, time) &&
@@ -433,7 +438,12 @@ void TrackerProcessor::mergeOverlappedTracker(const rclcpp::Time & time)
         // shape
         // set the shape of higher priority shape
         // bounding box: 0, cylinder: 1, convex hull: 2
-        if (data1.object.shape.type > data2.object.shape.type) {
+        // A measured lidar footprint is expressed in the retained object's
+        // frame. Do not replace it with a different object's lower type code.
+        const bool keep_lidar_footprint =
+          data1.is_unknown && data1.object.shape.type == lidar::Shape::POLYGON &&
+          lidar::hasBoxDimensions(data1.object.shape);
+        if (!keep_lidar_footprint && data1.object.shape.type > data2.object.shape.type) {
           data1.tracker->setObjectShape(data2.object.shape);
         }
 
@@ -598,7 +608,7 @@ void TrackerProcessor::getMergedObjects(
     // where K is the skew-symmetric matrix of the unit vector
 
     // More efficient: direct quaternion rotation formula
-    // v' = v + 2 * q_xyz × (q_xyz × v + q_w * v)
+    // v' = v + 2 * q_xyz 脳 (q_xyz 脳 v + q_w * v)
     const double cross_x = tf_qy * dz - tf_qz * dy + tf_qw * dx;
     const double cross_y = tf_qz * dx - tf_qx * dz + tf_qw * dy;
     const double cross_z = tf_qx * dy - tf_qy * dx + tf_qw * dz;

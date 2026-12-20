@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #define EIGEN_MPL2_ONLY
+#include "../r82_shape.hpp"
+#include <cstdlib>
+#include <cstdio>
 
 #include "autoware/shape_estimation/model/bounding_box.hpp"
 
@@ -90,8 +93,15 @@ bool BoundingBoxShapeModel::fitLShape(
   double theta_star;
   if (use_boost_bbox_optimizer_) {
     theta_star = boostOptimize(cluster, min_angle, max_angle);
-  } else {
+  } else if (ref_yaw_info_ || !r82_shape::lookup(&cluster, theta_star)) {
     theta_star = optimize(cluster, min_angle, max_angle);
+  } else if (std::getenv("R82_SHAPE_CHECK")) {
+    const float reference82 = optimize(cluster, min_angle, max_angle);
+    if (static_cast<double>(reference82) != theta_star) {
+      std::fprintf(stderr, "R82_SHAPE_MISMATCH points=%zu cpu=%.10g gpu=%.10g\n",
+        cluster.size(), static_cast<double>(reference82), theta_star);
+      theta_star = reference82;
+    }
   }
 
   const float sin_theta_star = std::sin(theta_star);

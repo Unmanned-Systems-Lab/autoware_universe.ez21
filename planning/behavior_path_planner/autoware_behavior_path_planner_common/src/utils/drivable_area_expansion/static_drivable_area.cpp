@@ -16,6 +16,19 @@
 #include "autoware/behavior_path_planner_common/utils/drivable_area_expansion/drivable_area_expansion.hpp"
 #include "autoware/motion_utils/trajectory/trajectory.hpp"
 
+#include "clip_seam.hpp"
+#include "context97.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <Eigen/Geometry>
+#include <boost/geometry/algorithms/distance.hpp>
+#include <boost/geometry/strategies/strategies.hpp>
+namespace autoware::behavior_path_planner::r97 {
+Evidence & frame(){static thread_local Evidence e;return e;}
+}
+#include "rear_cap.hpp"
+
 #include <autoware/motion_utils/resample/resample.hpp>
 #include <autoware_lanelet2_extension/utility/message_conversion.hpp>
 #include <autoware_lanelet2_extension/utility/query.hpp>
@@ -26,6 +39,10 @@
 #include <boost/geometry/algorithms/correct.hpp>
 #include <boost/geometry/algorithms/covered_by.hpp>
 #include <boost/geometry/algorithms/is_valid.hpp>
+#include <boost/geometry/algorithms/intersects.hpp>
+#include <boost/geometry/algorithms/intersection.hpp>
+#include <boost/geometry/geometries/linestring.hpp>
+#include <boost/geometry/geometries/point_xy.hpp>
 
 #include <lanelet2_core/geometry/Point.h>
 #include <lanelet2_core/geometry/Polygon.h>
@@ -35,6 +52,8 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <array>
 #include <set>
 #include <string>
 #include <utility>
@@ -42,6 +61,25 @@
 
 namespace
 {
+// R100: in-process timing for offline replay only, including all early returns.
+// Parent timing includes child timing. No cross-frame cache and no ROS timer.
+struct BoundsTimer100
+{
+  using Clock = std::chrono::steady_clock;
+  const char * key;
+  Clock::time_point start{};
+  explicit BoundsTimer100(const char * label) : key(std::getenv("CCAR100_TIMING") ? label : nullptr)
+  { if (key) start = Clock::now(); }
+  ~BoundsTimer100()
+  {
+    if (!key) return;
+    const auto now = Clock::now();
+    const double ms = std::chrono::duration<double,std::milli>(now-start).count();
+    std::fprintf(stderr,"R100_TIME %s %.3f t=%.6f\n",key,ms,
+      std::chrono::duration<double>(now.time_since_epoch()).count());
+  }
+};
+
 template <class T>
 std::vector<T> removeSharpPoints(const std::vector<T> & points)
 {
@@ -89,6 +127,27 @@ std::vector<T> removeSharpPoints(const std::vector<T> & points)
   return ret;
 }
 
+// R100: motion_utils normally copies and de-duplicates the *whole* bank
+// twice per iteration. Prove there is no overlap once, using its own helper.
+// On overlap, leave both original calls intact (their start indices differ).
+template <class T>
+double offset100(
+  const std::vector<T> & points, size_t i, const geometry_msgs::msg::Point & p,
+  bool distinct, bool lateral)
+{
+  if (!distinct) {
+    return lateral ? autoware::motion_utils::calcLateralOffset(points,p,i)
+                   : autoware::motion_utils::calcLongitudinalOffsetToSegment(points,i,p);
+  }
+  const auto a = autoware_utils_geometry::get_point(points.at(i));
+  const auto b = autoware_utils_geometry::get_point(points.at(i+1));
+  const Eigen::Vector3d d{b.x-a.x,b.y-a.y,0.0};
+  const Eigen::Vector3d v{p.x-a.x,p.y-a.y,0.0};
+  if (!lateral) return d.dot(v)/d.norm();
+  const Eigen::Vector3d z = d.cross(v);
+  return z(2)/d.norm();
+}
+
 template <class T>
 size_t findNearestSegmentIndexFromLateralDistance(
   const std::vector<T> & points, const geometry_msgs::msg::Point & target_point)
@@ -97,11 +156,12 @@ size_t findNearestSegmentIndexFromLateralDistance(
   using autoware_utils::calc_distance2d;
   using autoware_utils::normalize_radian;
 
+  const bool distinct = autoware::motion_utils::removeOverlapPoints(points,0).size()==points.size();
   std::optional<size_t> closest_idx{std::nullopt};
   double min_lateral_dist = std::numeric_limits<double>::max();
   for (size_t seg_idx = 0; seg_idx < points.size() - 1; ++seg_idx) {
     const double lon_dist =
-      autoware::motion_utils::calcLongitudinalOffsetToSegment(points, seg_idx, target_point);
+      offset100(points,seg_idx,target_point,distinct,false);
     const double segment_length = calc_distance2d(points.at(seg_idx), points.at(seg_idx + 1));
     const double lat_dist = [&]() {
       if (lon_dist < 0.0) {
@@ -110,7 +170,7 @@ size_t findNearestSegmentIndexFromLateralDistance(
       if (segment_length < lon_dist) {
         return calc_distance2d(points.at(seg_idx + 1), target_point);
       }
-      return std::abs(autoware::motion_utils::calcLateralOffset(points, target_point, seg_idx));
+      return std::abs(offset100(points,seg_idx,target_point,distinct,true));
     }();
     if (lat_dist < min_lateral_dist) {
       closest_idx = seg_idx;
@@ -134,17 +194,17 @@ size_t findNearestSegmentIndexFromLateralDistance(
   using autoware_utils::calc_distance2d;
   using autoware_utils::normalize_radian;
 
+  const bool distinct = autoware::motion_utils::removeOverlapPoints(points,0).size()==points.size();
   std::optional<size_t> closest_idx{std::nullopt};
   double min_lateral_dist = std::numeric_limits<double>::max();
+  const auto base_yaw = tf2::getYaw(target_point.orientation);
   for (size_t seg_idx = 0; seg_idx < points.size() - 1; ++seg_idx) {
-    const auto base_yaw = tf2::getYaw(target_point.orientation);
     const auto yaw =
       normalize_radian(calc_azimuth_angle(points.at(seg_idx), points.at(seg_idx + 1)) - base_yaw);
     if (yaw_threshold < std::abs(yaw)) {
       continue;
     }
-    const double lon_dist = autoware::motion_utils::calcLongitudinalOffsetToSegment(
-      points, seg_idx, target_point.position);
+    const double lon_dist = offset100(points,seg_idx,target_point.position,distinct,false);
     const double segment_length = calc_distance2d(points.at(seg_idx), points.at(seg_idx + 1));
     const double lat_dist = [&]() {
       if (lon_dist < 0.0) {
@@ -154,7 +214,7 @@ size_t findNearestSegmentIndexFromLateralDistance(
         return calc_distance2d(points.at(seg_idx + 1), target_point.position);
       }
       return std::abs(
-        autoware::motion_utils::calcLateralOffset(points, target_point.position, seg_idx));
+        offset100(points,seg_idx,target_point.position,distinct,true));
     }();
     if (lat_dist < min_lateral_dist) {
       closest_idx = seg_idx;
@@ -303,16 +363,18 @@ PolygonPoint transformBoundFrenetCoordinate(
 {
   // NOTE: findNearestSegmentIndex cannot be used since a bound's interval is sometimes too large to
   // find wrong nearest index.
-  std::vector<double> dist_to_bound_segment_vec;
+  // Same first-minimum semantics as std::min_element, without a
+  // temporary vector per polygon vertex. Preserve the first NaN as well.
+  size_t min_dist_seg_idx = 0;
+  double best = 0.;
   for (size_t i = 0; i < bound_points.size() - 1; ++i) {
-    const double dist_to_bound_segment = calcSquaredDistanceFromPointToSegment(
+    const double d = calcSquaredDistanceFromPointToSegment(
       bound_points.at(i), bound_points.at(i + 1), target_point);
-    dist_to_bound_segment_vec.push_back(dist_to_bound_segment);
+    if (!i || d < best) {
+      best = d;
+      min_dist_seg_idx = i;
+    }
   }
-
-  const size_t min_dist_seg_idx = std::distance(
-    dist_to_bound_segment_vec.begin(),
-    std::min_element(dist_to_bound_segment_vec.begin(), dist_to_bound_segment_vec.end()));
   const double lon_dist_to_segment = autoware::motion_utils::calcLongitudinalOffsetToSegment(
     bound_points, min_dist_seg_idx, target_point);
   const double lat_dist_to_segment =
@@ -619,11 +681,30 @@ std::vector<Point> updateBoundary(
   std::reverse(reversed_polygons.begin(), reversed_polygons.end());
 
   auto updated_bound = original_bound;
+  // Keep all original indices valid while applying obstacles from far to near.
+  // Equal XYZ values alone do not identify a vertex from the original bank.
+  struct Origin {
+    size_t road_index;
+    bool clip_start;
+    bool clip_end;
+  };
+  const size_t clip = original_bound.size();
+  std::vector<Origin> origin;
+  origin.reserve(clip);
+  for (size_t i = 0; i < clip; ++i) origin.push_back({i, false, false});
 
   // NOTE: Further obstacle is applied first since a part of the updated_bound is erased.
   for (const auto & polygon : reversed_polygons) {
+    if (polygon.empty() || updated_bound.size() < 2U) {
+      continue;
+    }
     const auto & start_poly = polygon.front();
     const auto & end_poly = polygon.back();
+    if (
+      start_poly.bound_seg_idx >= updated_bound.size() - 1U ||
+      end_poly.bound_seg_idx >= updated_bound.size()) {
+      continue;
+    }
 
     const double front_offset = autoware::motion_utils::calcLongitudinalOffsetToSegment(
       updated_bound, start_poly.bound_seg_idx, start_poly.point);
@@ -632,10 +713,24 @@ std::vector<Point> updateBoundary(
       0 < front_offset ? start_poly.bound_seg_idx + 1 : start_poly.bound_seg_idx;
     const size_t removed_end_idx = end_poly.bound_seg_idx;
 
-    // Validate indices before erasing
+    // If both projections lie in order on a single segment there is no original
+    // vertex between them. The erase range [i+1, i+1) is valid: insert only.
+    // Validate the offsets against the live segment, including earlier insertions.
+    const auto insert_only = [&]() {
+      if (start_poly.bound_seg_idx != end_poly.bound_seg_idx || !(front_offset > 0.0)) {
+        return false;
+      }
+      const auto & a = updated_bound.at(start_poly.bound_seg_idx);
+      const auto & b = updated_bound.at(start_poly.bound_seg_idx + 1U);
+      const auto end_offset = autoware::motion_utils::calcLongitudinalOffsetToSegment(
+        updated_bound, end_poly.bound_seg_idx, end_poly.point);
+      const auto length = std::hypot(b.x - a.x, b.y - a.y);
+      return std::isfinite(length) && end_offset > front_offset && end_offset <= length;
+    }();
+    // Preserve rejection of invalid, out-of-range and reversed intervals.
     if (
       removed_start_idx >= updated_bound.size() || removed_end_idx >= updated_bound.size() ||
-      removed_start_idx > removed_end_idx) {
+      (removed_start_idx > removed_end_idx && !insert_only)) {
       auto clock{rclcpp::Clock{RCL_ROS_TIME}};
       RCLCPP_WARN_STREAM_THROTTLE(
         rclcpp::get_logger("behavior_path_planner").get_child("utils"), clock, 5000,
@@ -651,6 +746,36 @@ std::vector<Point> updateBoundary(
     const auto obj_points = convertToGeometryPoints(polygon);
     updated_bound.insert(
       updated_bound.begin() + removed_start_idx, obj_points.begin(), obj_points.end());
+    origin.erase(origin.begin() + removed_start_idx, origin.begin() + removed_end_idx + 1);
+    origin.insert(origin.begin() + removed_start_idx, obj_points.size(), Origin{clip, false, false});
+    origin[removed_start_idx].clip_start = true;
+    origin[removed_start_idx + obj_points.size() - 1].clip_end = true;
+  }
+
+  // A projection past its indexed segment can leave the boundary retracing
+  // a few millimetres. Only the road vertex B at a clip joint may be removed.
+  // Test the original geometry, never a chord across two obstacle contours.
+  std::vector<size_t> folded;
+  for (size_t i = 1; i + 1 < origin.size(); ++i) {
+    const auto b = origin[i].road_index;
+    if (b == clip) continue;
+    const auto retraces = [&](size_t ia, size_t ic) {
+      const auto c = origin[ic].road_index;
+      return c < clip && ((ic > i && c == b + 1) || (ic < i && b == c + 1)) &&
+             c_car::clip_seam::retracesOriginal(
+               updated_bound[ia], updated_bound[i], updated_bound[ic],
+               original_bound[b], original_bound[c]);
+    };
+    if ((origin[i - 1].clip_end && retraces(i - 1, i + 1)) ||
+        (origin[i + 1].clip_start && retraces(i + 1, i - 1))) {
+      folded.push_back(i);
+    }
+  }
+  for (size_t n = folded.size(); n > 0; --n) {
+    const size_t i = folded[n - 1];
+    // Never merge competing edits across the same pair of road vertices.
+    if ((n > 1 && folded[n - 2] + 1 == i) || (n < folded.size() && i + 1 == folded[n])) continue;
+    updated_bound.erase(updated_bound.begin() + i);
   }
   return updated_bound;
 }
@@ -1066,12 +1191,206 @@ static bool clipCycleBounds(
   return true;
 }
 
+// On a closed route the two cut indices can straddle the storage seam.
+// The expanded banks come from two independent offset curves. Use the directed
+// *map* cycle to compute the cut sections, never index an offset by a map index.
+static std::optional<std::vector<Point>>
+sliceCycleBank(const std::vector<Point> & bank, const std::vector<Point> & raw_left,
+               const std::vector<Point> & raw_right, const bool left_side, const double expansion)
+{
+  if (bank.size() < 4 || !isSamePoint(bank.front(), bank.back()) || raw_left.size() < 2 ||
+      raw_right.size() < 2)
+    return std::nullopt;
+  struct Hit {
+    double index;
+    Point p;
+  };
+  const auto hit = [&](const Point & l, const Point & r) -> std::optional<Hit> {
+    const double width = std::hypot(l.x - r.x, l.y - r.y);
+    if (!(width > 1e-4)) return std::nullopt;
+    const double nx = (l.x - r.x) / width, ny = (l.y - r.y) / width;
+    const double x = (l.x + r.x) * 0.5, y = (l.y + r.y) * 0.5;
+    const auto forward = [&](const Point & p) { return (p.x - x) * ny - (p.y - y) * nx; };
+    std::optional<Hit> result;
+    for (size_t i = 0; i + 1 < bank.size(); ++i) {
+      const auto & a = bank[i];
+      const auto & b = bank[i + 1];
+      const double lo = forward(a), hi = forward(b);
+      // Half-open intervals count a shared vertex once. Reject a return arm.
+      if (!(lo <= 0.0 && hi > 0.0 && hi - lo > 1e-10)) continue;
+      const double t = -lo / (hi - lo);
+      Point p;
+      p.x = a.x + t * (b.x - a.x);
+      p.y = a.y + t * (b.y - a.y);
+      p.z = a.z + t * (b.z - a.z);
+      const double radial = ((p.x - x) * nx + (p.y - y) * ny) * (left_side ? 1.0 : -1.0);
+      // The bank may be unexpanded where a protected edge type was skipped.
+      if (!std::isfinite(radial) || !std::isfinite(p.z) || radial < width * 0.5 - 0.02 ||
+          radial > width * 0.5 + std::max(0.0, expansion) + 0.05)
+        continue;
+      if (result) return std::nullopt;
+      result = Hit{static_cast<double>(i) + t, p};
+    }
+    return result;
+  };
+  const auto begin = hit(raw_left.front(), raw_right.front());
+  const auto end = hit(raw_left.back(), raw_right.back());
+  if (!begin || !end || std::abs(begin->index - end->index) < 1e-8) return std::nullopt;
+  const size_t period = bank.size() - 1;
+  const double last = end->index + (end->index < begin->index ? period : 0);
+  std::vector<Point> out{begin->p};
+  out.reserve(period + 2);
+  for (size_t i = static_cast<size_t>(begin->index) + 1; i < last; ++i) {
+    const auto & p = bank[i % period];
+    if (!isSamePoint(out.back(), p) && !isSamePoint(end->p, p)) out.push_back(p);
+  }
+  out.push_back(end->p);
+  return out;
+}
+
+static bool coversDirectedPath(const PathWithLaneId::_points_type & poses,
+                               const std::vector<Point> & left, const std::vector<Point> & right,
+                               const Pose & ego)
+{
+  if (poses.size() < 2 || left.size() < 2 || right.size() < 2) return false;
+  autoware_utils::Polygon2d polygon;
+  for (const auto & p : left)
+    polygon.outer().emplace_back(p.x, p.y);
+  for (auto it = right.rbegin(); it != right.rend(); ++it)
+    polygon.outer().emplace_back(it->x, it->y);
+  boost::geometry::correct(polygon);
+  if (!boost::geometry::is_valid(polygon)) return false;
+  const auto inside = [&](const Point & p) {
+    return boost::geometry::covered_by(autoware_utils::Point2d(p.x, p.y), polygon);
+  };
+  if (!inside(ego.position)) return false;
+  return std::all_of(poses.begin(), poses.end(),
+                     [&](const auto & p) { return inside(p.point.pose.position); });
+}
+
+// Fixed-goal refinement appends poses at -1.0 and -0.5 m. A last input
+// sample between those two stations creates a short, exactly retraced segment.
+// Keep all samples, including existing stops. Order only this collinear tail
+// on a single lane. Do not alter transitions, reverse motion or the goal.
+static void orderOverlappingGoalSamples(PathWithLaneId & path, const Pose & goal)
+{
+  auto & p = path.points;
+  const auto n = p.size();
+  if (n < 5 || !isSamePoint(p.back().point.pose.position, goal.position) ||
+      p.back().point.longitudinal_velocity_mps != 0.0F)
+    return;
+  const double yaw = tf2::getYaw(p.back().point.pose.orientation);
+  const double hx = std::cos(yaw), hy = std::sin(yaw);
+  const auto & end = p.back().point.pose.position;
+  const auto dist = [&](size_t i) {
+    const auto & q = p[n - i].point.pose.position;
+    return (end.x - q.x) * hx + (end.y - q.y) * hy;
+  };
+  if (!(std::abs(dist(3) - 1.0) < 1e-3 && std::abs(dist(2) - 0.5) < 1e-3 && dist(5) > dist(3) &&
+        dist(3) > dist(4) && dist(4) > dist(2)))
+    return;
+  for (size_t i = 2; i <= 5; ++i) {
+    const auto & sample = p[n - i];
+    const auto & q = sample.point.pose.position;
+    const double heading = tf2::getYaw(sample.point.pose.orientation);
+    if (sample.lane_ids != p.back().lane_ids || sample.lane_ids.size() != 1 ||
+        !std::isfinite(heading) || !std::isfinite(sample.point.longitudinal_velocity_mps) ||
+        sample.point.longitudinal_velocity_mps < 0 ||
+        std::abs((end.x - q.x) * hy - (end.y - q.y) * hx) > 1e-3 ||
+        std::cos(heading - yaw) * (i == 4 ? -1 : 1) < 0.9999)
+      return;
+  }
+  auto & overlap = p[n - 4].point;
+  auto & anchor = p[n - 3].point;
+  if (overlap.is_final || anchor.is_final) return;
+  // Align the reversed tangent with the forward segment. Preserve the
+  // lower limit upstream, including any zero applied by avoidance.
+  overlap.pose.orientation = anchor.pose.orientation;
+  anchor.longitudinal_velocity_mps =
+      std::min(anchor.longitudinal_velocity_mps, overlap.longitudinal_velocity_mps);
+  std::swap(p[n - 4], p[n - 3]);
+}
+
+// Only for the pre-obstacle corridor. Later clipping must not be undone on
+// account of a shifted path or a reference point inside an obstacle.
+static bool restoreExpandedCycle(PathWithLaneId & path, const PlannerData & data,
+                                 const std::vector<DrivableLanes> & lanes,
+                                 const std::vector<Point> & left, const std::vector<Point> & right,
+                                 std::vector<Point> & clipped_left,
+                                 std::vector<Point> & clipped_right)
+{
+  const auto & dp = data.drivable_area_expansion_parameters;
+  if (lanes.empty() || path.points.size() < 2 ||
+      (dp.drivable_area_left_bound_offset <= 0.0 && dp.drivable_area_right_bound_offset <= 0.0) ||
+      left.size() < 4 || right.size() < 4 || !isSamePoint(left.front(), left.back()) ||
+      !isSamePoint(right.front(), right.back()))
+    return true;
+
+  orderOverlappingGoalSamples(path, data.route_handler->getGoalPose());
+  const auto & ego = data.self_odometry->pose.pose;
+  const auto & params = data.parameters;
+  const auto poses = autoware::motion_utils::cropBackwardPoints(
+      path.points, ego.position, data.findEgoSegmentIndex(path.points),
+      params.backward_path_length + params.input_path_interval);
+  if (clipped_left.size() > 2 && clipped_right.size() > 2 &&
+      coversDirectedPath(poses, clipped_left, clipped_right, ego))
+    return true;
+
+  // Bind the *actual* ordered lane IDs to their mapped geometry and let
+  // cycleCenterline check directed connectivity, endpoint IDs, unique lanes,
+  // and paired normal cross-sections on that original geometry only.
+  std::vector<Point> raw_left, raw_right;
+  const auto & map = data.route_handler->getLaneletMapPtr();
+  if (!map) return false;
+  for (const auto & pair : lanes) {
+    const auto id = pair.left_lane.id();
+    if (id != pair.right_lane.id() || !pair.middle_lanes.empty() || !map->laneletLayer.exists(id))
+      return false;
+    const auto ll = data.route_handler->getLaneletsFromId(id);
+    const auto l = ll.leftBound3d();
+    const auto r = ll.rightBound3d();
+    if (l.size() < 2 || l.size() != r.size()) return false;
+    for (size_t j = raw_left.empty() ? 0 : 1; j < l.size(); ++j) {
+      raw_left.push_back(lanelet::utils::conversion::toGeomMsgPt(l[j]));
+      raw_right.push_back(lanelet::utils::conversion::toGeomMsgPt(r[j]));
+    }
+  }
+  const auto center = cycleCenterline(lanes, data, raw_left, raw_right);
+  if (!center || !clipCycleBounds(*center, poses, params.vehicle_length, params.base_link2front,
+                                  raw_left, raw_right, &ego, params.vehicle_width))
+    return false;
+
+  auto l = sliceCycleBank(left, raw_left, raw_right, true, dp.drivable_area_left_bound_offset);
+  auto r = sliceCycleBank(right, raw_left, raw_right, false, dp.drivable_area_right_bound_offset);
+  if (!l || !r || !coversDirectedPath(poses, *l, *r, ego)) return false;
+  clipped_left = std::move(*l);
+  clipped_right = std::move(*r);
+  return true;
+}
+
+namespace
+{
+struct ClipFrame
+{
+  const PathWithLaneId * owner{};
+  const void * samples{};
+  std::weak_ptr<const PlannerData> planner;
+  const void * odom{};
+  builtin_interfaces::msg::Time stamp{};
+};
+// No pose, path, or obstacle history. Invalidate at every generation entry.
+// An unrelated caller gets no permission to shorten a boundary.
+thread_local ClipFrame clip_frame{};
+}  // namespace
+
 void generateDrivableArea(
   PathWithLaneId & path, const std::vector<DrivableLanes> & lanes,
   const bool enable_expanding_hatched_road_markings, const bool enable_expanding_intersection_areas,
   const bool enable_expanding_freespace_areas,
   const std::shared_ptr<const PlannerData> planner_data, const bool is_driving_forward)
 {
+  const BoundsTimer100 timer100("generateDrivableArea");
+  clip_frame = {};
   if (path.points.empty()) {
     return;
   }
@@ -1134,6 +1453,17 @@ void generateDrivableArea(
     }
   }
 
+  if (is_driving_forward && !skip_left && !skip_right &&
+      !restoreExpandedCycle(
+        path, *planner_data, lanes, left, right, path.left_bound, path.right_bound)) {
+    // Keep the output non-empty and stopped. Never issue speed on a shortcut.
+    for (auto & p : path.points) p.point.longitudinal_velocity_mps = 0.0F;
+    static rclcpp::Clock clock(RCL_STEADY_TIME);
+    RCLCPP_WARN_THROTTLE(
+      rclcpp::get_logger("c_car.native_bounds"), clock, 2000,
+      "Expanded cycle failed directed coverage, holding the path stopped");
+  }
+
   if (path.left_bound.empty() || path.right_bound.empty()) {
     auto clock{rclcpp::Clock{RCL_ROS_TIME}};
     RCLCPP_ERROR_STREAM_THROTTLE(
@@ -1147,12 +1477,17 @@ void generateDrivableArea(
     autoware::behavior_path_planner::drivable_area_expansion::expand_drivable_area(
       path, planner_data);
   }
+  if (is_driving_forward && planner_data->self_odometry && !path.points.empty()) {
+    const auto & odom = planner_data->self_odometry;
+    clip_frame = {&path, path.points.data(), planner_data, odom.get(), odom->header.stamp};
+  }
 }
 
 void generateDrivableArea(
   PathWithLaneId & path, const double vehicle_length, const double offset,
   const bool is_driving_forward)
 {
+  clip_frame = {};
   using autoware_utils::calc_offset_pose;
 
   // remove path points which is close to the previous point
@@ -1292,6 +1627,7 @@ std::vector<DrivableLanes> expandLanelets(
   const std::vector<DrivableLanes> & drivable_lanes, const double left_bound_offset,
   const double right_bound_offset, const std::vector<std::string> & types_to_skip)
 {
+  const BoundsTimer100 timer100("expandLanelets");
   if (left_bound_offset == 0.0 && right_bound_offset == 0.0) return drivable_lanes;
 
   std::vector<DrivableLanes> expanded_drivable_lanes{};
@@ -1327,9 +1663,10 @@ std::vector<DrivableLanes> expandLanelets(
 }
 
 // NOTE: Assuming that path.right/left_bound is already created.
-void extractObstaclesFromDrivableArea(
+void clipDrivableBoundsUnchecked(
   PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles)
 {
+  const BoundsTimer100 timer100("clipDrivableBoundsUnchecked");
   if (obstacles.empty()) {
     return;
   }
@@ -1392,6 +1729,678 @@ void extractObstaclesFromDrivableArea(
     // update boundary
     bound = drivable_area_processing::updateBoundary(bound, unique_polygons);
   }
+}
+
+namespace
+{
+// A forward cut cannot turn an impassable pinch point into a through lane.
+// Keep only an initial part of the CURRENT, fully obstacle-clipped banks,
+// and put a terminal stop before its transverse closure. No old speeds,
+// opening of a bank or reclassification of an obstacle is allowed.
+bool boundedCrossingPrefix(
+  PathWithLaneId & path, const std::vector<Point> & clean_left,
+  const std::vector<Point> & clean_right, const std::vector<DrivableAreaInfo::Obstacle> & constraints,
+  const std::vector<boost::geometry::model::d2::point_xy<double>> & hits)
+{
+  const BoundsTimer100 timer100("boundedCrossingPrefix");
+  const auto data = clip_frame.planner.lock();
+  if (hits.empty() || !data || !data->self_odometry || !data->route_handler ||
+      clip_frame.owner != &path || clip_frame.samples != path.points.data() ||
+      data->self_odometry.get() != clip_frame.odom ||
+      data->self_odometry->header.stamp != clip_frame.stamp ||
+      path.points.size() < 4 || rclcpp::Time(clip_frame.stamp).nanoseconds() <= 0) return false;
+  const auto & ego = data->self_odometry->pose.pose;
+  const auto & p = data->parameters;
+  const auto & samples = path.points;
+  const double front = p.base_link2front;
+  const double rear = p.vehicle_length - front;
+  const double half = 0.5 * p.vehicle_width;
+  if (!(front > 0. && rear > 0. && half > 0.) ||
+      !std::isfinite(ego.position.x) || !std::isfinite(ego.position.y)) return false;
+  const auto dist = [](const auto & a, const auto & b) {return std::hypot(a.x-b.x,a.y-b.y);};
+  const auto pose = [&](size_t k) -> const Pose & {return samples[k].point.pose;};
+  const size_t ego_k = autoware::motion_utils::findNearestIndex(samples,ego.position);
+  if (!(dist(ego.position,pose(ego_k).position) < 3.) ||
+      !(std::cos(tf2::getYaw(ego.orientation) - tf2::getYaw(pose(ego_k).orientation)) > 0.8))
+    return false;
+  constexpr double stop_gap = 8.0;
+  constexpr double guard = 0.30;
+  const double nose = std::hypot(std::max(front,rear),half);
+  const double reserve = stop_gap + nose + guard;
+  std::vector<double> arc(samples.size(),0.);
+  size_t last = ego_k;
+  for (size_t i = ego_k+1; i < samples.size(); ++i) {
+    const auto & a = pose(i-1).position;
+    const auto & b = pose(i).position;
+    const double ds = dist(a,b), yaw = tf2::getYaw(pose(i-1).orientation);
+    if (!(ds > 1.e-5 && ds < 3.5 && (b.x-a.x)*std::cos(yaw)+(b.y-a.y)*std::sin(yaw) > 0.5*ds))
+      return false;
+    arc[i] = arc[i-1]+ds;
+    if (arc[i]>32.) break;
+    last = i;
+  }
+  if (last <= ego_k+1 || !(arc[last]>reserve)) return false;
+  // R100: before building the base polygon, require at least one cut
+  // passing the same ego and all-hit projections used below. This only
+  // rejects impossible searches. All acceptance checks remain unchanged.
+  bool possible100=false;
+  for (size_t end=last; end>ego_k && arc[end]>reserve; --end) {
+    const auto & pt=pose(end).position;
+    const double yaw=tf2::getYaw(pose(end).orientation);
+    const double c=std::cos(yaw),s=std::sin(yaw);
+    if (!((ego.position.x-pt.x)*c + (ego.position.y-pt.y)*s < -reserve)) continue;
+    if (std::all_of(hits.begin(),hits.end(),[&](const auto & q){
+      return (q.x()-pt.x)*c + (q.y()-pt.y)*s > guard;
+    })) {
+      possible100=true;
+      break;
+    }
+  }
+  if (!possible100) return false;
+  const auto ring = [](const auto & l, const auto & r) {
+    autoware_utils::Polygon2d area;
+    for (const auto & q : l) area.outer().emplace_back(q.x,q.y);
+    for (auto i = r.rbegin();i != r.rend();++i) area.outer().emplace_back(i->x,i->y);
+    boost::geometry::correct(area);
+    return area;
+  };
+  const auto base = ring(clean_left, clean_right);
+  if (!boost::geometry::is_valid(base)) return false;
+  // A crossing can lie in the middle of the obstacle's envelope. Keep the
+  // near edge of every involved polygon beyond the closure as well.
+  std::vector<Point> blockage;
+  std::vector<bool> attributed(hits.size(),false);
+  for (const auto & ob:constraints) {
+    if (!boost::geometry::is_valid(ob.poly) || !ob.poly.inners().empty()) return false;
+    const auto & ring2=ob.poly.outer();
+    if (ring2.size()<4) return false;
+    bool close=false;
+    for (size_t h=0;h<hits.size();++h) {
+      const auto & q=hits[h];
+      const auto mark=[&](){close=true;attributed[h]=true;};
+      if (boost::geometry::covered_by(autoware_utils::Point2d(q.x(),q.y()),ob.poly)) mark();
+      for (size_t j=1;j<ring2.size();++j) {
+        const auto & a=ring2[j-1];const auto & b=ring2[j];
+        if (!std::isfinite(a.x()) || !std::isfinite(a.y()) ||
+            !std::isfinite(b.x()) || !std::isfinite(b.y())) return false;
+        const double dx=b.x()-a.x(),dy=b.y()-a.y(),hx=q.x()-a.x(),hy=q.y()-a.y();
+        const double f=std::clamp((hx*dx+hy*dy)/std::max(1.e-12,dx*dx+dy*dy),0.,1.);
+        if (std::hypot(hx-f*dx,hy-f*dy)<1.) mark();
+      }
+    }
+    if (close) for (const auto & v:ring2) {
+      Point pt;
+      pt.x=v.x();
+      pt.y=v.y();
+      blockage.push_back(pt);
+    }
+  }
+  if (blockage.empty() || std::find(attributed.begin(),attributed.end(),false)!=attributed.end())
+    return false;
+  // R97: the unshifted lane is not the path the car is following. For a
+  // distant pinch, also test the *geometry only* of the last native final
+  // trajectory on this frame, stopping before the same cap. No old speed
+  // is copied. The original clipped banks are still output, unmodified.
+  const auto & witness=r97::frame();
+  bool attempted97=false;
+  double usable97=0.;
+  const char * why97="not_evaluated";
+  const auto verify97=[&](){
+    namespace bg=boost::geometry;
+    if(!witness.prior || witness.fixed.empty() || witness.live.empty() ||
+       witness.ns!=rclcpp::Time(clip_frame.stamp).nanoseconds() ||
+       witness.state!=data->self_odometry.get() || witness.objects!=data->dynamic_object.get() ||
+       witness.handler!=data->route_handler.get() || !data->dynamic_object ||
+       witness.prior->header.frame_id!="map" || witness.prior->points.size()<3){
+      why97="no_same_frame_evidence";return;
+    }
+    const auto from=rclcpp::Time(witness.prior->header.stamp).nanoseconds();
+    if(from<=0 || witness.now<from || witness.now-from>200000000LL) {
+      why97="stale_final";return;
+    }
+    const auto & line=witness.prior->points;
+    size_t k=0;
+    for(size_t i=1;i<line.size();++i)
+      if(dist(line[i].pose.position,ego.position)<dist(line[k].pose.position,ego.position))k=i;
+    if(!(dist(line[k].pose.position,ego.position)<.75) || k+2>=line.size()){
+      why97="start_mismatch";return;
+    }
+    // Distinguish an exact locked soft envelope from the actual measured
+    // polygon. All other constraints, including unmatched duplicates, remain.
+    std::vector<const r97::Fixed*> key;
+    for(const auto & ob:constraints){
+      const r97::Fixed * chosen=nullptr;
+      for(const auto & f:witness.fixed){
+        if(f.bank.is_left!=ob.is_left || !(f.bank.pose==ob.pose))continue;
+        const auto & a=f.bank.poly.outer(); const auto & b=ob.poly.outer();
+        if(a.size()!=b.size() || !std::equal(a.begin(),a.end(),b.begin(),
+            [](const auto & x,const auto & y){return x.x()==y.x() && x.y()==y.y();}))continue;
+        if(chosen){why97="ambiguous";return;}
+        chosen=&f;
+      }
+      key.push_back(chosen);
+    }
+    if(std::none_of(key.begin(),key.end(),[](auto f){return bool(f);})){
+      why97="no_locked_match";return;
+    }
+    // The coordinate distance to a conservative AABB is a lower bound.
+    // Always run the polygon test if either bound is inconclusive.
+    struct Box97{
+      double xmin,xmax,ymin,ymax;
+      bool beyond(double x,double y,double r) const {
+        return x+r<xmin || y+r<ymin || x-r>xmax || y-r>ymax;
+      }
+    };
+    const auto box=[](const auto & poly){
+      Box97 b{1.e20,-1.e20,1.e20,-1.e20};
+      for(const auto & p:poly.outer()){
+        b.xmin=std::min(b.xmin,p.x()); b.xmax=std::max(b.xmax,p.x());
+        b.ymin=std::min(b.ymin,p.y()); b.ymax=std::max(b.ymax,p.y());
+      }
+      return b;
+    };
+    std::vector<Box97> boxes,banks;
+    for(const auto & p:witness.live)boxes.push_back(box(p));
+    for(const auto & ob:constraints)banks.push_back(box(ob.poly));
+    const auto test=[&](double x,double y,double h,double pad){
+      if(!std::isfinite(x+y+h+pad)){why97="invalid_pose";return false;}
+      autoware_utils::Polygon2d body;
+      const double c=std::cos(h),s=std::sin(h);
+      for(double u:{-rear-pad,front+pad}){
+        const double v=u<0 ? -half-pad : half+pad;
+        body.outer().emplace_back(x+u*c-v*s,y+u*s+v*c);
+        body.outer().emplace_back(x+u*c+v*s,y+u*s-v*c);
+      }
+      bg::correct(body);
+      if(!bg::covered_by(body,base)){why97="expanded_lane";return false;}
+      for(size_t i=0;i<constraints.size();++i){
+        const auto & ob=constraints[i];
+        if(key[i]){
+          if(!(bg::distance(body,key[i]->physical.poly)>key[i]->hard+1.e-5)){
+            why97="locked_clearance";return false;
+          }
+        }else if(!banks[i].beyond(x,y,nose+2*pad+.001) && !bg::disjoint(body,ob.poly)){why97="other_bank";return false;}
+      }
+      for(const auto & f:witness.fixed)
+        if(!box(f.physical.poly).beyond(x,y,nose+2*pad+f.hard+.001) && !(bg::distance(body,f.physical.poly)>f.hard+1.e-5)){why97="other_lock";return false;}
+      for(size_t m=0;m<witness.live.size();++m)
+        if(!boxes[m].beyond(x,y,nose+2*pad+.201) && !(bg::distance(body,witness.live[m])>.20+1.e-5)){why97="live_clearance";return false;}
+      return true;
+    };
+    if(!test(ego.position.x,ego.position.y,tf2::getYaw(ego.orientation),0.))return;
+    auto previous=ego;
+    double travelled=0.;
+    for(size_t j=k;j<line.size();++j){
+      const auto & q=line[j].pose;
+      const auto & a=previous.position;
+      const auto & b=q.position;
+      const double h=tf2::getYaw(previous.orientation);
+      const double turn=std::remainder(tf2::getYaw(q.orientation)-h,2.*M_PI);
+      const double step=dist(a,b);
+      if(!(step<=2. && std::abs(turn)<.42 && (j==k ||
+           ((b.x-a.x)*std::cos(h)+(b.y-a.y)*std::sin(h)>.7*step)))){
+        why97="path_discontinuity";return;
+      }
+      const auto span=step+nose*std::abs(turn);
+      const int n=std::max(1,int(std::ceil(span/.10)));
+      for(int i=0;i<n;++i){
+        const double t=(i+.5)/n;
+        if(!test(a.x+t*(b.x-a.x),a.y+t*(b.y-a.y),h+t*turn,span/(2*n)))return;
+      }
+      previous=q;
+      if(j!=k)travelled+=step;
+      // Use signed progress on the current path, not just length on a
+      // previous path. Do not bridge an incomplete trace or a route change.
+      const auto ix=autoware::motion_utils::findNearestIndex(samples,b);
+      if(ix<ego_k || ix>last || !(dist(b,pose(ix).position)<4.)){
+        why97="off_route";return;
+      }
+      usable97=std::max(usable97,std::min(arc[ix],travelled));
+      if(usable97>=16.)break;
+    }
+    why97="trace_end";
+  };
+  const auto trace_start97=std::chrono::steady_clock::now();
+  int trials97=0;
+  const char * fail97="no_cap";
+  bool via97=false;
+
+
+  for (size_t end = last; end > ego_k && arc[end] > reserve; --end) {
+    const auto & pt = pose(end).position;
+    const double yaw = tf2::getYaw(pose(end).orientation);
+    const double c = std::cos(yaw),s = std::sin(yaw);
+    const auto proj = [&](const Point & q) {return (q.x-pt.x)*c + (q.y-pt.y)*s;};
+    // All crossings, not just the first one returned by the geometry library,
+    // must be beyond the cut. The cut must be ahead of the actual car as well.
+    if (!(proj(ego.position) < -reserve) ||
+        !std::all_of(blockage.begin(),blockage.end(),[&](const auto & q){return proj(q)>guard;}) ||
+        !std::all_of(hits.begin(),hits.end(),[&](const auto & q){
+          return (q.x()-pt.x)*c + (q.y()-pt.y)*s > guard;
+        })) continue;
+    const auto clip = [&](const auto & bank, const double side, auto & out) {
+      auto it = std::find_if(bank.begin(),bank.end(),[&](const auto & q){return proj(q)>=0.;});
+      if (it==bank.begin() || it==bank.end()) return false;
+      // A folded bank could re-enter the retained region. Reject even if
+      // the offending point is on a later leg of the route.
+      if (!std::all_of(it,bank.end(),[&](const auto & q){return proj(q)>=0.;})) return false;
+      const auto & a = *std::prev(it);
+      const double u = -proj(a)/(proj(*it)-proj(a));
+      if (!(u>0. && u<=1.)) return false;
+      Point cap;
+      cap.x = a.x+(it->x-a.x)*u;
+      cap.y = a.y+(it->y-a.y)*u;
+      cap.z = a.z+(it->z-a.z)*u;
+      const double width = side*((cap.y-pt.y)*c-(cap.x-pt.x)*s);
+      if (!(width>half+guard && width<9.) || !std::isfinite(cap.z)) return false;
+      out.assign(bank.begin(),it);
+      if (dist(out.back(),cap) > 1.e-7) out.push_back(cap);
+      return out.size()>=2;
+    };
+    std::vector<Point> l,r;
+    if (!clip(path.left_bound,1.,l) || !clip(path.right_bound,-1.,r)) continue;
+    const auto area = ring(l,r);
+    if (!boost::geometry::is_valid(area)) continue;
+    // Find a braking point before the cap. Measure along its normal so
+    // the Euclidean reserve also holds on curved roads and at any body yaw.
+    size_t stop=ego_k;
+    size_t tail=ego_k;
+    for (size_t j=ego_k;j<end;++j) {
+      const double f=proj(pose(j).position);
+      if (!(f < -(nose+guard))) break;
+      tail=j;
+      if (f < -reserve && (j==ego_k || j==stop+1)) stop=j;
+    }
+    if (stop<=ego_k || tail<=stop || tail+1>=samples.size()) continue;
+    // Re-check the measured vehicle and the prefix on the current banks.
+    // Check every swept interval using intermediate rectangles and a
+    // conservative pad for inter-sample translation and rotation.
+    const auto fits = [&](double x,double y,double a,double pad){
+      if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(a))) return false;
+      const double ca=std::cos(a),sa=std::sin(a);
+      autoware_utils::Polygon2d body;
+      for (double u : {-rear-pad,front+pad}) {
+        const double v=u<0 ? -half-pad : half+pad;
+        body.outer().emplace_back(x+u*ca-v*sa,y+u*sa+v*ca);
+        body.outer().emplace_back(x+u*ca+v*sa,y+u*sa-v*ca);
+      }
+      boost::geometry::correct(body);
+      if (!(boost::geometry::covered_by(body,area) && boost::geometry::covered_by(body,base)))
+        return false;
+      // A polygon can have been skipped during a bank edit. Never rely on
+      // the edited line alone when converting a rejection into a prefix.
+      for (const auto & ob:constraints)
+        if (!boost::geometry::disjoint(body,ob.poly)) return false;
+      return true;
+    };
+    const auto covers = [&](){
+      if (!fits(ego.position.x,ego.position.y,tf2::getYaw(ego.orientation),0.)) return false;
+      Pose prev=ego;
+      // Include all samples that will actually be published. Trim only
+      // zero-speed tail geometry beyond the independently verified stop.
+      for (size_t j=ego_k;j<=tail;++j) {
+        const auto & a=prev.position;
+        const auto & b=pose(j).position;
+        const auto h=tf2::getYaw(prev.orientation);
+        const double turn=std::remainder(tf2::getYaw(pose(j).orientation)-h,2.*M_PI);
+        if (!(std::abs(turn)<0.7)) return false;
+        const double ds=dist(a,b)+nose*std::abs(turn);
+        const int n=std::max(1,static_cast<int>(std::ceil(ds/0.4)));
+        for (int k=0;k<n;++k){
+          const double f=(k+0.5)/n;
+          if (!fits(a.x+(b.x-a.x)*f,a.y+(b.y-a.y)*f,h+turn*f,ds/(2*n))) {
+            if (j<=stop+1) return false;
+            tail=j-1;
+            return true;
+          }
+        }
+        prev=pose(j);
+      }
+      return true;
+    };
+    ++trials97;
+    if (!covers()) {
+      fail97="center_or_virtual_bank";
+      // The alternative never authorizes a through-path. Keep every current
+      // bank and original stop. Require a full body swept check past the
+      // stop and an independent stopping reserve before the conflict.
+      if(!attempted97){attempted97=true;verify97();}
+      if(!(usable97>=std::max(8.,arc[stop+1]+.5) && arc[stop]>=2. &&
+          arc[stop]<=13. && arc[end]>=14.))continue;
+      // Preserve the same zero-speed support tail as the original clipping
+      // code. Shortening it every cycle recursively consumed the input to
+      // MPT. The stop and all later points have zero speed; the verified
+      // sweep extends beyond the first zero. Never carry forward old speed.
+      via97=true;
+    }
+    auto count=stop;
+    for (size_t j=ego_k; j<=tail; ++j) {
+      const double v=samples[j].point.longitudinal_velocity_mps;
+      if (!(v>=0. && std::isfinite(v))) return false;
+      if (v==0.) count=std::min(count,j);
+    }
+    if(std::getenv("CCAR97_BOUNDS")){
+      const auto took=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-trace_start97).count();
+      RCLCPP_INFO(rclcpp::get_logger("c_car.native_bounds"),
+        "R97_SEAL odom=%.3f via=%d cap=%.2f stop=%.2f checked=%.2f tries=%d elapsed_ms=%.2f",
+        rclcpp::Time(clip_frame.stamp).seconds(), int(via97),arc[end],arc[count],usable97,trials97,took);
+    }
+    path.points.resize(tail+1);
+    for (size_t j=count;j<=tail;++j) path.points[j].point.longitudinal_velocity_mps=0.F;
+    path.left_bound.swap(l);
+    path.right_bound.swap(r);
+    static rclcpp::Clock clk(RCL_STEADY_TIME);
+    RCLCPP_INFO_THROTTLE(rclcpp::get_logger("c_car.native_bounds"),clk,500,
+      "r73 sealed prefix cap=%.2f stop=%.2f tail=%.2f odom_s=%.3f",
+      arc[end],arc[count],arc[tail],rclcpp::Time(clip_frame.stamp).seconds());
+    return true;
+  }
+  if(std::getenv("CCAR97_BOUNDS")){
+    const auto took=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-trace_start97).count();
+    RCLCPP_INFO(rclcpp::get_logger("c_car.native_bounds"),
+      "R97_FAIL odom=%.3f why=%s check=%s checked=%.2f tries=%d elapsed_ms=%.2f",
+      rclcpp::Time(clip_frame.stamp).seconds(),fail97,why97,usable97,trials97,took);
+  }
+  return false;
+}
+}  // namespace
+
+
+static bool tryClipDrivableBoundsImpl100(
+  PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles,
+  PathWithLaneId * failed)
+{
+  const BoundsTimer100 timer100("tryClipDrivableBoundsImpl100");
+  if (obstacles.empty()) return true;
+  if (path.points.empty() || path.left_bound.size() < 2 || path.right_bound.size() < 2) {
+    return false;
+  }
+  auto left = path.left_bound;
+  auto right = path.right_bound;
+  clipDrivableBoundsUnchecked(path, obstacles);
+
+  // Obstacle clipping can move one end past the expanded corridor's rear
+  // closure. Check this separately from left/right bank crossings. On failure
+  // restore the input for the existing retry / stopped-path logic.
+  const auto valid_ring = [](const auto & lhs, const auto & rhs) {
+    autoware_utils::Polygon2d poly;
+    auto & ring = poly.outer();
+    ring.reserve(lhs.size() + rhs.size() + 1U);
+    for (const auto & p : lhs) ring.emplace_back(p.x, p.y);
+    for (auto it = rhs.rbegin(); it != rhs.rend(); ++it) ring.emplace_back(it->x, it->y);
+    boost::geometry::correct(poly);
+    return boost::geometry::is_valid(poly);
+  };
+  using Line = boost::geometry::model::linestring<boost::geometry::model::d2::point_xy<double>>;
+  const auto line = [](const auto & bound) {
+    Line result;
+    result.reserve(bound.size());
+    for (const auto & p : bound) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y)) return Line{};
+      result.emplace_back(p.x, p.y);
+    }
+    return result;
+  };
+  const auto l = line(path.left_bound);
+  const auto r = line(path.right_bound);
+  if (l.size() >= 2 && r.size() >= 2 && !boost::geometry::intersects(l, r)) {
+    using c_car::rear_cap::Result;
+    Point start{}, next{};
+    double rear_clearance = 0.0;
+    const auto data = clip_frame.planner.lock();
+    if (clip_frame.owner == &path && clip_frame.samples == path.points.data() &&
+        data && data->self_odometry && data->self_odometry.get() == clip_frame.odom &&
+        data->self_odometry->header.stamp == clip_frame.stamp) {
+      const auto & pose = data->self_odometry->pose.pose;
+      const auto & q = pose.orientation;
+      const auto & params = data->parameters;
+      const double rear = params.vehicle_length - params.base_link2front;
+      if (std::abs(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1.0) < 0.01 &&
+          rear > 0.0 && params.base_link2front > 0.0) {
+        start = pose.position;
+        next = start;
+        const double yaw = tf2::getYaw(q);
+        next.x += std::cos(yaw);
+        next.y += std::sin(yaw);
+        rear_clearance = rear + 0.30;
+      }
+    }
+    const auto result = c_car::rear_cap::trim(
+      path.left_bound, path.right_bound, start, next, valid_ring, rear_clearance);
+    if (result == Result::unchanged) return true;
+    static rclcpp::Clock clock(RCL_STEADY_TIME);
+    if (result != Result::reject) {
+      RCLCPP_INFO_THROTTLE(
+        rclcpp::get_logger("c_car.native_bounds"), clock, 1000,
+        "Rear closure trimmed behind vehicle, bank=%s",
+        result == Result::trimmed_left ? "left" : "right");
+      return true;
+    }
+    RCLCPP_WARN_THROTTLE(
+      rclcpp::get_logger("c_car.native_bounds"), clock, 1000,
+      "Rear closure crossing unresolved; rejecting obstacle clip");
+  }
+  if (l.size() >= 2 && r.size() >= 2) {
+    static rclcpp::Clock event_clock(RCL_STEADY_TIME);
+    std::vector<Line::value_type> hits;
+    boost::geometry::intersection(l,r,hits);
+    if (!hits.empty()) {
+      if (boundedCrossingPrefix(path, left, right, obstacles, hits)) return true;
+      const auto & pt = hits.front();
+      RCLCPP_WARN_THROTTLE(rclcpp::get_logger("c_car.native_bounds"),event_clock,750,
+        "Obstacle banks cross at (%.3f,%.3f) count=%zu constraints=%zu odom_s=%.3f",
+        pt.x(),pt.y(),hits.size(),obstacles.size(),rclcpp::Time(clip_frame.stamp).seconds());
+    }
+  }
+  path.left_bound.swap(left);
+  path.right_bound.swap(right);
+  // trim() and boundedCrossingPrefix() do not modify banks on failure.
+  // Hand the exact failed cut to the zero-speed fallback in this call only.
+  if (failed) {
+    failed->left_bound.swap(left);
+    failed->right_bound.swap(right);
+  }
+  return false;
+}
+
+bool tryClipDrivableBounds(
+  PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles)
+{
+  return tryClipDrivableBoundsImpl100(path, obstacles, nullptr);
+}
+
+namespace
+{
+// The last successful final cut belongs to the route handler, not the worker thread.
+// It is a stop-only geometric reference. No previous speed or timestamp is stored.
+struct FinalCut
+{
+  std::weak_ptr<RouteHandler> handler;
+  std::weak_ptr<lanelet::LaneletMap> map;
+  std::array<uint8_t, 16> route{};
+  builtin_interfaces::msg::Time route_stamp{};
+  int64_t last_ns{};
+  std::string frame;
+  std::vector<Point> left, right;
+  geometry_msgs::msg::Pose anchor;
+  geometry_msgs::msg::Pose reference;
+  Point last_pose;
+};
+
+bool validCut(const PathWithLaneId & path)
+{
+  if (path.left_bound.size() < 2U || path.right_bound.size() < 2U) return false;
+  autoware_utils::Polygon2d area;
+  auto & ring = area.outer();
+  ring.reserve(path.left_bound.size() + path.right_bound.size() + 1U);
+  for (const auto & q : path.left_bound) ring.emplace_back(q.x, q.y);
+  for (auto it = path.right_bound.rbegin(); it != path.right_bound.rend(); ++it)
+    ring.emplace_back(it->x, it->y);
+  boost::geometry::correct(area);
+  return boost::geometry::is_valid(area);
+}
+
+bool stopGeometry(PathWithLaneId & path, const bool accepted, const bool has_obstacles)
+{
+  static std::mutex mutex;
+  static std::vector<FinalCut> cuts;
+  const auto data = clip_frame.planner.lock();
+  const auto exact = clip_frame.owner == &path && clip_frame.samples == path.points.data();
+  const std::lock_guard<std::mutex> guard(mutex);
+  cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [](const auto & e) {
+    return e.handler.expired() || e.map.expired();
+  }), cuts.end());
+  if (!exact || !data || !data->route_handler || !data->self_odometry ||
+      data->self_odometry.get() != clip_frame.odom ||
+      data->self_odometry->header.stamp != clip_frame.stamp || path.points.size() < 2U) {
+    cuts.clear();
+    return false;
+  }
+  const auto & h = data->route_handler;
+  auto it = std::find_if(cuts.begin(), cuts.end(), [&](const auto & e) {
+    return e.handler.lock() == h;
+  });
+  const auto clear = [&]() { if (it != cuts.end()) cuts.erase(it); return false; };
+  if (!has_obstacles) return clear();
+  const auto map = h->getLaneletMapPtr();
+  const auto route = h->getRouteUuid().uuid;
+  const auto header = h->getRouteHeader();
+  const auto & pose = data->self_odometry->pose.pose;
+  const auto & pos = pose.position;
+  const auto ns = rclcpp::Time(clip_frame.stamp).nanoseconds();
+  if (!map || ns <= 0 || !std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+      !std::isfinite(tf2::getYaw(pose.orientation)) ||
+      std::all_of(route.begin(), route.end(), [](auto b) {return b == 0;})) return clear();
+
+  const auto nearest = [&](const Point & p) -> const geometry_msgs::msg::Pose & {
+    return path.points.at(autoware::motion_utils::findNearestIndex(path.points, p)).point.pose;
+  };
+  const auto distance = [](const Point & a, const Point & b) {
+    return std::hypot(a.x-b.x, a.y-b.y);
+  };
+  const auto aligned = [](const auto & a, const auto & b, double angle) {
+    return std::cos(tf2::getYaw(a.orientation)-tf2::getYaw(b.orientation)) > std::cos(angle);
+  };
+  if (accepted) {
+    // Never learn from an unvalidated combined polygon, or from a stop-only rebuild.
+    if (!validCut(path)) return clear();
+    const auto & ref = nearest(pos);
+    if (!aligned(pose, ref, 0.8)) return clear();
+    FinalCut q{h,map,route,header.stamp,ns,path.header.frame_id,path.left_bound,
+               path.right_bound,pose,ref,pos};
+    if (it == cuts.end()) cuts.push_back(std::move(q)); else *it = std::move(q);
+    return false;
+  }
+  if (it == cuts.end()) return false;
+  const auto & current_ref = nearest(it->reference.position);
+  if (it->route != route || it->route_stamp != header.stamp || it->map.lock() != map ||
+      path.header.frame_id != it->frame || ns < it->last_ns || ns-it->last_ns > 750000000LL ||
+      !(distance(pos,it->last_pose) < 1.5) || !(distance(pos,it->anchor.position) < 3.5) ||
+      !aligned(pose,it->anchor,0.55) || !aligned(current_ref,it->reference,0.25) ||
+      !(distance(current_ref.position,it->reference.position) < 1.0)) return clear();
+  // Caller has forced every speed to zero. Keep the current reference, current
+  // lane IDs and current header. Only the two previously verified banks survive.
+  if (!std::all_of(path.points.begin(),path.points.end(),[](const auto & p) {
+    return p.point.longitudinal_velocity_mps == 0.0F;
+  })) return clear();
+  path.left_bound = it->left;
+  path.right_bound = it->right;
+  it->last_ns = ns;
+  it->last_pose = pos;
+  return true;
+}
+
+// No compatible history (e.g. a gap in odometry). Clip *all* observations
+// in this frame, and retain only an independently verified, continuous prefix
+// for braking when the two banks cross far beyond the optimization horizon.
+// A prefix is never a reason to authorize motion or to populate the cache.
+bool currentStopPrefix(
+  PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles,
+  const PathWithLaneId & current)
+{
+  const BoundsTimer100 timer100("currentStopPrefix");
+  const auto data = clip_frame.planner.lock();
+  if (!data || !data->self_odometry || path.points.size() < 2U ||
+      clip_frame.owner != &path || clip_frame.samples != path.points.data() ||
+      data->self_odometry.get() != clip_frame.odom ||
+      data->self_odometry->header.stamp != clip_frame.stamp ||
+      path.left_bound.size() < 2U || path.right_bound.size() < 2U || obstacles.empty() ||
+      !std::all_of(path.points.begin(),path.points.end(),[](const auto & p){
+        return p.point.longitudinal_velocity_mps == 0.0F;
+      })) return false;
+  const auto & pose = data->self_odometry->pose.pose;
+  const auto & origin = pose.position;
+  const auto & pts = path.points;
+  const auto start = autoware::motion_utils::findNearestIndex(pts,origin);
+  const auto dist = [](const auto & a, const auto & b) {
+    return std::hypot(a.x-b.x,a.y-b.y);
+  };
+  const auto & ref = pts.at(start).point.pose;
+  if (!(dist(ref.position,origin)<4.0) ||
+      !(std::cos(tf2::getYaw(pose.orientation)-tf2::getYaw(ref.orientation)) > 0.70)) return false;
+  // The clip depends on point positions, never the path's target speeds.
+  // current is invocation-local and cannot be used to authorize motion.
+  PathWithLaneId local;
+  double along = 0.0;
+  for (size_t i=start+1; i<pts.size(); ++i) {
+    along += dist(pts[i].point.pose.position,pts[i-1].point.pose.position);
+    if (along < 25.0) continue;
+    if (along > 32.0) break;
+    const auto & end = pts[i].point.pose;
+    const auto yaw = tf2::getYaw(end.orientation);
+    const auto prefix = [&](const auto & bank, auto & out) {
+      const auto k=std::find_if(bank.begin(),bank.end(),[&](const auto & p) {
+        return (p.x-end.position.x)*std::cos(yaw)+(p.y-end.position.y)*std::sin(yaw)>=0.0;
+      });
+      // No interior point or following intrusion within 22m may be dropped.
+      if (k==bank.end() || k==bank.begin() || !(dist(*k,end.position)<9.0) ||
+          std::any_of(k,bank.end(),[&](const auto & p){return !(dist(p,origin)>22.0);}))
+        return false;
+      out.assign(bank.begin(),k+1);
+      return true;
+    };
+    if (!prefix(current.left_bound,local.left_bound) ||
+        !prefix(current.right_bound,local.right_bound) || !validCut(local)) continue;
+    const auto & left=local.left_bound.back();
+    const auto & right=local.right_bound.back();
+    const double dx=right.x-left.x,dy=right.y-left.y;
+    const double u=std::clamp(((origin.x-left.x)*dx+(origin.y-left.y)*dy)/
+      std::max(1.e-12,dx*dx+dy*dy),0.0,1.0);
+    if (!(std::hypot(left.x+u*dx-origin.x,left.y+u*dy-origin.y)>22.0)) continue;
+    path.left_bound.swap(local.left_bound);
+    path.right_bound.swap(local.right_bound);
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
+
+
+
+
+void extractObstaclesFromDrivableArea(
+  PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles)
+{
+  const BoundsTimer100 timer100("extractObstaclesFromDrivableArea");
+  // Last check after resampling and combining every scene module. A crossing
+  // must never become a drivable output, even if the earlier preview was valid.
+  const auto original_size = path.points.size();
+  PathWithLaneId failed100;
+  const auto accepted = tryClipDrivableBoundsImpl100(path, obstacles, &failed100);
+  if (accepted) {
+    // A truncated, terminal-stop prefix is not a through-passage.
+    stopGeometry(path, true, !obstacles.empty() && path.points.size() == original_size);
+    return;
+  }
+  for (auto & p : path.points) p.point.longitudinal_velocity_mps = 0.0F;
+  const bool held = stopGeometry(path, false, !obstacles.empty());
+  const bool local = !held && currentStopPrefix(path, obstacles, failed100);
+  static rclcpp::Clock clock(RCL_STEADY_TIME);
+  RCLCPP_WARN_THROTTLE(
+    rclcpp::get_logger("c_car.native_bounds"), clock, 500,
+    "Final cut rejected, zero speed, stop_geometry=%s odom_s=%.3f",
+    held ? "verified_banks" : local ? "current_stop_prefix" : "no_compatible_cache",rclcpp::Time(clip_frame.stamp).seconds());
 }
 
 std::vector<lanelet::ConstPoint3d> getBoundWithHatchedRoadMarkings(
@@ -1788,6 +2797,7 @@ std::vector<geometry_msgs::msg::Point> postProcess(
   const std::vector<DrivableLanes> & drivable_lanes, const bool is_left,
   const bool is_driving_forward)
 {
+  const BoundsTimer100 timer100("postProcess");
   const auto lanelets = utils::transformToLanelets(drivable_lanes);
   const auto & current_pose = planner_data->self_odometry->pose.pose;
   const auto & route_handler = planner_data->route_handler;
@@ -1994,7 +3004,34 @@ std::vector<geometry_msgs::msg::Point> calcBound(
   auto [bound, skip] = prepareBound(
     planner_data, drivable_lanes, enable_expanding_hatched_road_markings,
     enable_expanding_intersection_areas, enable_expanding_freespace_areas, is_left);
-  return skip ? bound : postProcess(bound, path, planner_data, drivable_lanes, is_left, is_driving_forward);
+  if (skip) return bound;
+  auto result = postProcess(bound, path, planner_data, drivable_lanes, is_left, is_driving_forward);
+  // Use the same map stations during the avoidance feasibility check, before
+  // target selection. Each invocation retains its caller's lane expansion flags.
+  const auto & dp = planner_data->drivable_area_expansion_parameters;
+  if (!is_driving_forward || bound.size() < 4 || !isSamePoint(bound.front(), bound.back()) ||
+      (dp.drivable_area_left_bound_offset <= 0.0 && dp.drivable_area_right_bound_offset <= 0.0)) {
+    return result;
+  }
+  auto [other, skip_other] = prepareBound(
+    planner_data, drivable_lanes, enable_expanding_hatched_road_markings,
+    enable_expanding_intersection_areas, enable_expanding_freespace_areas, !is_left);
+  if (skip_other) return result;
+  auto opposite = postProcess(other, path, planner_data, drivable_lanes, !is_left, true);
+  PathWithLaneId feasibility_path;
+  feasibility_path.points = path.points;
+  if (!restoreExpandedCycle(
+        feasibility_path, *planner_data, drivable_lanes,
+        is_left ? bound : other, is_left ? other : bound,
+        is_left ? result : opposite, is_left ? opposite : result)) {
+    // Never open the full offset ring on failure. The final paired check in
+    // generateDrivableArea is authoritative and holds ambiguous output stopped.
+    static rclcpp::Clock clock(RCL_STEADY_TIME);
+    RCLCPP_WARN_THROTTLE(
+      rclcpp::get_logger("c_car.native_bounds"), clock, 2000,
+      "Unable to restore expanded preselection bounds, retaining original clipping");
+  }
+  return result;
 }
 
 std::vector<DrivableLanes> combineDrivableLanes(
