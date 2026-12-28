@@ -12,6 +12,7 @@
 #include "autoware/behavior_path_static_obstacle_avoidance_module/road72.hpp"
 #include <boost/geometry/algorithms/is_valid.hpp>
 #include "sweep80.hpp"
+#include "side_hold.hpp"
 #include "sweep87.hpp"
 #include "native_shape85.hpp"
 #include "context97.hpp"
@@ -1645,7 +1646,40 @@ void StaticObstacleAvoidanceModule::retainAppliedClips(const PathWithLaneId & pa
     if (std::abs(lat) > native_clip::History::side_band_m && (lat > 0) != candidate.is_left) {
       deny("changed_side"); continue;
     }
-    if (!(boost::geometry::distance(ref, candidate.poly) <= half_width)) {
+    const double edge_clearance = boost::geometry::distance(ref, candidate.poly);
+    if (!(edge_clearance <= half_width)) {
+      // Only a full, verified live cut may create a side hold. A hold is
+      // never a reason to pass, change direction, relax a stop or hide a target.
+      const auto & velocity = o.object.kinematics.initial_twist_with_covariance.twist.linear;
+      const auto & edge = candidate.is_left ? path.left_bound : path.right_bound;
+      const bool full = base94 && banks94 && base94->points.size() == path.points.size() &&
+        autoware::motion_utils::isDrivingForward(base94->points).value_or(false);
+      const bool static_class = lock_label == ObjectClassification::UNKNOWN ||
+        lock_label == ObjectClassification::CAR || lock_label == ObjectClassification::TRUCK ||
+        lock_label == ObjectClassification::BUS || lock_label == ObjectClassification::TRAILER;
+      const bool eligible = static_class && !o.is_classification_unstable && !revisit &&
+        !replacement92 && !receipts_->recentlyMoving(o.object.object_id.uuid) &&
+        boost::geometry::is_valid(candidate.poly) && boost::geometry::is_valid(footprint);
+      const bool applied_here = full && eligible &&
+        std::any_of(banks94->obstacles.begin(), banks94->obstacles.end(),
+          [&](const auto & bank) { return sameConstraint(bank, candidate); }) &&
+        std::any_of(edge.begin(), edge.end(), [&](const auto & pt) {
+          return boost::geometry::distance(
+            autoware_utils::Point2d(pt.x, pt.y), candidate.poly) < 1.e-3;
+        });
+      if (side_hold::acquire(
+          full, applied_here, eligible, v.count, std::hypot(velocity.x, velocity.y),
+          edge_clearance, half_width, lat, candidate.is_left,
+          native_clip::History::side_band_m, odAge94)) {
+        const auto now_check = clock_->now().nanoseconds();
+        const auto again = receipts_->check(applied, ns, now_check, nullptr, speed_limit);
+        if (!again.reason && again.latest == v.latest && again.x == v.x && again.y == v.y &&
+            !receipts_->recentlyMoving(o.object.object_id.uuid)) {
+          utils::queueSideHold(planner_data_, clock_, id, candidate,
+            ClipConstraint{o.getPose(), footprint, candidate.is_left});
+          continue;
+        }
+      }
       deny("outside_corridor"); continue;
     }
     // The reference is not the optimized turning path. Retain an already

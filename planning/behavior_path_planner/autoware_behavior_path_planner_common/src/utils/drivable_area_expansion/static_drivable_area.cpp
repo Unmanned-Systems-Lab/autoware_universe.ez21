@@ -2379,6 +2379,8 @@ bool currentStopPrefix(
 
 
 
+#include "side_holds.inc"
+
 void extractObstaclesFromDrivableArea(
   PathWithLaneId & path, const std::vector<DrivableAreaInfo::Obstacle> & obstacles)
 {
@@ -2391,9 +2393,12 @@ void extractObstaclesFromDrivableArea(
   if (accepted) {
     // A truncated, terminal-stop prefix is not a through-passage.
     stopGeometry(path, true, !obstacles.empty() && path.points.size() == original_size);
+    if (path.points.size() == original_size) applySideHolds(path, obstacles);
+    else side_proposals.clear();
     return;
   }
   for (auto & p : path.points) p.point.longitudinal_velocity_mps = 0.0F;
+  side_proposals.clear();
   const bool held = stopGeometry(path, false, !obstacles.empty());
   const bool local = !held && currentStopPrefix(path, obstacles, failed100);
   static rclcpp::Clock clock(RCL_STEADY_TIME);

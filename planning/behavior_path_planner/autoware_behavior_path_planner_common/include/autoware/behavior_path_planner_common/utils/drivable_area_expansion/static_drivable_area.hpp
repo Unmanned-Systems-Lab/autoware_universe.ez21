@@ -25,6 +25,13 @@ namespace autoware::behavior_path_planner::utils
 {
 using autoware::behavior_path_planner::drivable_area_expansion::DrivableAreaExpansionParameters;
 
+// A proposal becomes a retained exclusion only after the final, native
+// drivable-area result contains the same applied bank on this exact frame.
+void queueSideHold(
+  const std::shared_ptr<const PlannerData> & data, const rclcpp::Clock::SharedPtr & clock,
+  const std::string & id, const DrivableAreaInfo::Obstacle & bank,
+  const DrivableAreaInfo::Obstacle & observed);
+
 /**
  * @brief finds the index of the first lane in the provided vector that overlaps with a preceding
  * lane (excluding the immediate predecessor in the vector)
