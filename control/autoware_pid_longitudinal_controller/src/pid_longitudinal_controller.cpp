@@ -258,6 +258,16 @@ void PidLongitudinalController::setTrajectory(const autoware_planning_msgs::msg:
     return;
   }
 
+  // Track first receipt of a new valid plan, not repeated reads of its header.
+  // The plan header originates upstream of smoothing. It is not an actuator stamp.
+  const auto seq = rclcpp::Time(msg.header.stamp).nanoseconds();
+  const auto prev = rclcpp::Time(m_trajectory.header.stamp).nanoseconds();
+  if (seq > 0 && seq >= prev && seq <= clock_->now().nanoseconds()) {
+    if (seq > prev) m_new_plan_at = std::chrono::steady_clock::now();
+    m_plan_valid_this_tick = true;
+  } else {
+    m_new_plan_at.reset();
+  }
   m_trajectory = msg;
 }
 
@@ -412,6 +422,7 @@ trajectory_follower::LongitudinalOutput PidLongitudinalController::run(
   trajectory_follower::InputData const & input_data)
 {
   // set input data
+  m_plan_valid_this_tick = false;
   setTrajectory(input_data.current_trajectory);
   setKinematicState(input_data.current_odometry);
   setCurrentAcceleration(input_data.current_accel);
@@ -608,7 +619,10 @@ void PidLongitudinalController::changeControlState(
     }
   }
   m_control_state = control_state;
-  if (control_state != ControlState::DRIVE) m_in_curve = false;
+  if (control_state != ControlState::DRIVE) {
+    m_in_curve = false;
+    m_falling_speed.reset();
+  }
 }
 
 void PidLongitudinalController::updateControlState(const ControlData & control_data)
@@ -1194,7 +1208,23 @@ double PidLongitudinalController::applyVelocityFeedback(const ControlData & cont
     allow_release, clock_->now().nanoseconds(), rclcpp::Time(odom.header.stamp).nanoseconds(),
     rclcpp::Time(m_trajectory.header.stamp).nanoseconds(), pos.x, pos.y, current_vel,
     odom.twist.twist.linear.y, target_motion.vel, pid_contributions.at(1), ff_acc + pid_acc);
-  const double corrected = m_pid_vel.limitFeedback(pid_acc + relief);
+  // Rolling DRIVE support acts inside the feedback, acceleration and jerk limits.
+  // Never boost a command to coast or brake. Discard stale speed history.
+  const double initial = m_pid_vel.limitFeedback(pid_acc + relief);
+  const auto stamp = clock_->now().nanoseconds();
+  const auto fresh = [stamp](const auto & header) {
+    const auto source = rclcpp::Time(header.stamp).nanoseconds();
+    return source > 0 && stamp >= source && stamp - source <= 200000000LL;
+  };
+  const bool eligible =
+    is_under_control && m_control_state == ControlState::DRIVE &&
+    control_data.shift == Shift::Forward && !m_current_operation_mode.is_in_transition &&
+    time_under_control >= 5.0 && control_data.stop_dist > std::max(8.0, stop_guard) &&
+    m_prev_ctrl_cmd.acc > 0.0 && fresh(odom.header) && m_plan_valid_this_tick &&
+    m_new_plan_at && std::chrono::steady_clock::now() - *m_new_plan_at <= std::chrono::milliseconds(200);
+  const double rolling = m_falling_speed.update(
+    eligible, control_data.dt, current_vel, target_motion.vel, ff_acc + initial);
+  const double corrected = m_pid_vel.limitFeedback(initial + rolling);
   pid_contributions.at(1) += corrected - pid_acc;
   const double feedback_acc = ff_acc + corrected;
 

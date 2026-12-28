@@ -94,6 +94,7 @@ Controller::Controller(const rclcpp::NodeOptions & node_options) : Node("control
       throw std::domain_error("[LongitudinalController] invalid algorithm");
   }
 
+  sw_pub_ = create_publisher<SWTrace>("/c_car/debug/sw_tracking", rclcpp::QoS{8}.best_effort());
   control_cmd_pub_ = create_publisher<autoware_control_msgs::msg::Control>(
     "~/output/control_cmd", rclcpp::QoS{1}.transient_local());
   pub_processing_time_lat_ms_ =
@@ -160,6 +161,7 @@ bool Controller::processData(rclcpp::Clock & clock)
   is_ready &= getData(current_accel_ptr_, sub_accel_, "acceleration");
   is_ready &= getData(current_steering_ptr_, sub_steering_, "steering");
   is_ready &= getData(current_trajectory_ptr_, sub_ref_path_, "trajectory");
+  sw_take_=clock.now().nanoseconds();
   is_ready &= getData(current_odometry_ptr_, sub_odometry_, "odometry");
   is_ready &= getData(current_operation_mode_ptr_, sub_operation_mode_, "operation mode");
 
@@ -231,6 +233,7 @@ void Controller::callbackTimerControl()
   publishProcessingTime(stop_watch_.toc("lateral"), pub_processing_time_lat_ms_);
 
   stop_watch_.tic("longitudinal");
+  const auto sw_use=now().nanoseconds();
   const auto lon_out = longitudinal_controller_->run(*input_data);
   publishProcessingTime(stop_watch_.toc("longitudinal"), pub_processing_time_lon_ms_);
 
@@ -248,6 +251,11 @@ void Controller::callbackTimerControl()
   out.lateral = lat_out.control_cmd;
   out.longitudinal = lon_out.control_cmd;
   control_cmd_pub_->publish(out);
+  sw_send({sw_ns(input_data->current_trajectory.header.stamp), sw_ns(out.stamp), sw_take_,
+           sw_use, now().nanoseconds(), sw_ns(input_data->current_odometry.header.stamp),
+           sw_ns(lon_out.control_cmd.stamp),sw_micro(out.longitudinal.velocity),
+           sw_micro(out.longitudinal.acceleration),sw_micro(out.lateral.steering_tire_angle)});
+
 
   // 6. publish debug
   published_time_publisher_->publish_if_subscribed(control_cmd_pub_, out.stamp);

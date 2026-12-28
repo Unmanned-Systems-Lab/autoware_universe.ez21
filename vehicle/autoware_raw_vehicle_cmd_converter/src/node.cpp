@@ -104,6 +104,28 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
       });
   }
   max_accel_cmd_ = declare_parameter<double>("max_throttle");
+  drive_slew_rate_ = declare_parameter<double>("drive_slew_rate", 0.0);
+  const auto drive_csv = declare_parameter<std::string>("csv_path_drive_accel_map", "");
+  if (drive_slew_rate_ != 0.0 || !drive_csv.empty()) {
+    if ((drive_slew_rate_ != 0.10 && drive_slew_rate_ != 0.15) ||
+        !convert_accel_cmd_ || !convert_brake_cmd_ || !enable_gear_throttle_interlock_ ||
+        startup_throttle_duration_ <= 0.0 || drive_csv.empty() ||
+        !drive_accel_map_.readAccelMapFromCSV(drive_csv, true)) {
+      throw std::invalid_argument("Invalid C-Car forward throttle configuration.");
+    }
+  }
+  const auto high_base = declare_parameter<std::string>("trial_forward_base_csv", "");
+  const auto high_drive = declare_parameter<std::string>("trial_forward_drive_csv", "");
+  if (!high_base.empty() || !high_drive.empty()) {
+    if (!std::isfinite(max_accel_cmd_) || max_accel_cmd_ <= c_car::kMapEnd ||
+        max_accel_cmd_ > c_car::kTrialMax || drive_slew_rate_ != .15 || drive_csv.empty() ||
+        startup_throttle_duration_ != 5. || startup_throttle_limit_ != .15 ||
+        !high_base_map_.readAccelMapFromCSV(high_base, true) ||
+        !high_drive_map_.readAccelMapFromCSV(high_drive, true)) {
+      throw std::invalid_argument("Invalid experimental D maps or control limits.");
+    }
+    have_high_maps_ = true;
+  }
   max_brake_cmd_ = declare_parameter<double>("max_brake");
   max_steer_cmd_ = declare_parameter<double>("max_steer");
   min_steer_cmd_ = declare_parameter<double>("min_steer");
@@ -189,9 +211,32 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
       std::bind(&RawVehicleCommandConverterNode::onActuationStatus, this, _1));
   }
 
+  if (enable_gear_throttle_interlock_ && drive_slew_rate_ > 0.) {
+    sub_stop87_ = create_subscription<StopFactors87>(
+      "/planning/planning_factors/obstacle_stop", rclcpp::QoS{1}.best_effort(),
+      [this](StopFactors87::ConstSharedPtr msg) {
+        stop87_received_ = SteadyClock::now();
+        stop87_.update(sw_ns(msg->header.stamp), *msg);
+      });
+    sub_preview_ = create_subscription<PreviewTrajectory>(
+      "~/input/trajectory", rclcpp::QoS{1}.best_effort(),
+      [this](PreviewTrajectory::ConstSharedPtr msg, const rclcpp::MessageInfo & info) {
+        if (msg->header.frame_id != "map" ||
+            (preview_trajectory_ &&
+             sw_ns(msg->header.stamp) <= sw_ns(preview_trajectory_->header.stamp))) {
+          preview_.reset();
+          preview_trajectory_.reset();
+          return;
+        }
+        preview_received_ = SteadyClock::now();
+        preview_sent_ns_ = info.get_rmw_message_info().source_timestamp;
+        preview_trajectory_ = msg;
+      });
+  }
   sub_control_cmd_ = create_subscription<Control>(
     "~/input/control_cmd", 1, std::bind(&RawVehicleCommandConverterNode::onControlCmd, this, _1));
 
+  sw_pub_ = create_publisher<SWTrace>("/c_car/debug/sw_pedal", rclcpp::QoS{8}.best_effort());
   pub_actuation_cmd_ = create_publisher<ActuationCommandStamped>("~/output/actuation_cmd", 1);
   debug_pub_steer_pid_ = create_publisher<Float32MultiArrayStamped>(
     "/vehicle/raw_vehicle_cmd_converter/debug/steer_pid", 1);
@@ -208,6 +253,8 @@ RawVehicleCommandConverterNode::RawVehicleCommandConverterNode(
 
 void RawVehicleCommandConverterNode::publishActuationCmd()
 {
+  const auto sw_eval=now().nanoseconds();
+  sw_map_=sw_demand_=sw_age_=-1.;
   /* check if all necessary data is available */
   if (!current_odometry_ || !control_cmd_ptr_ || !current_steer_ptr_) {
     RCLCPP_WARN_EXPRESSION(
@@ -313,6 +360,12 @@ void RawVehicleCommandConverterNode::publishActuationCmd()
   timestamp_diff->stamp = current_time;
   timestamp_diff->data = (current_time - control_cmd_stamp_).seconds();
   pub_control_component_latency_->publish(*timestamp_diff);
+  sw_send({sw_ns(control_cmd.stamp),sw_eval,current_time.nanoseconds(),
+           sw_ns(current_odometry_->header.stamp),sw_micro(vel),sw_micro(control_cmd.longitudinal.velocity),
+           sw_micro(acc),sw_micro(desired_accel_cmd),sw_micro(sw_map_),sw_micro(sw_demand_),
+           sw_micro(sw_age_),sw_micro(actuation_cmd.actuation.accel_cmd),
+           sw_micro(actuation_cmd.actuation.brake_cmd)});
+
 }
 
 double RawVehicleCommandConverterNode::calculateSteerFromMap(
@@ -372,7 +425,15 @@ double RawVehicleCommandConverterNode::calculateAccelMap(
   } else {
     accel_cmd_is_zero = false;
   }
-  desired_accel_cmd = std::min(std::max(desired_accel_cmd, 0.0), max_accel_cmd_);
+  // The extra range belongs exclusively to the gated forward cruise controller.
+  // Retain the original limit on reverse and ROS local / remote requests.
+  double limit = max_accel_cmd_;
+  if (drive_slew_rate_ > 0.0 &&
+      (!startup_gate_mode_ || startup_gate_mode_->mode != OperationModeState::AUTONOMOUS ||
+       !gear_command_ || gear_command_->command != GearCommand::DRIVE)) {
+    limit = std::min(limit, c_car::kNormalMax);
+  }
+  desired_accel_cmd = std::min(std::max(desired_accel_cmd, 0.0), limit);
   return desired_accel_cmd;
 }
 
@@ -400,6 +461,8 @@ bool RawVehicleCommandConverterNode::gearPermitsThrottle() const
 
 void RawVehicleCommandConverterNode::resetStartupThrottle()
 {
+  drive_slew_.reset();
+  preview_.reset();
   startup_begin_.reset();
   startup_vehicle_moved_ = false;
 }
@@ -415,6 +478,7 @@ double RawVehicleCommandConverterNode::limitStartupThrottle(
   const auto & mode = *startup_gate_mode_;
   if (!mode.is_in_transition &&
       (mode.mode == OperationModeState::LOCAL || mode.mode == OperationModeState::REMOTE)) {
+    drive_slew_.reset();
     return brake > 0.0 ? 0.0 : request;
   }
 
@@ -439,6 +503,8 @@ double RawVehicleCommandConverterNode::limitStartupThrottle(
     startup_vehicle_moved_ = true;
   }
   if (!propulsion) {
+    preview_.reset();
+    drive_slew_.reset();
     return 0.0;
   }
   if (!startup_begin_) {
@@ -447,6 +513,64 @@ double RawVehicleCommandConverterNode::limitStartupThrottle(
   const double elapsed = std::chrono::duration<double>(steady_now - *startup_begin_).count();
   const double progress = std::min(elapsed / startup_throttle_duration_, 1.0);
   if (gear_command_->command == GearCommand::DRIVE) {
+    if (drive_slew_rate_ > 0.0) {
+      double revised = 0.0;
+      const auto acc = control.longitudinal.acceleration;
+      if (!drive_accel_map_.getThrottle(acc, std::abs(velocity.x), revised)) {
+        drive_slew_.reset();
+        return 0.0;
+      }
+      const bool steer_fresh = straight_steering_ &&
+        isFresh(straight_steering_->stamp, straight_steering_received_, timestamp, steady_now);
+      const double cmd_angle = control.lateral.steering_tire_angle;
+      g6::Evidence evidence86;
+      double straight = c_car::straightAllowance(cmd_angle, *current_steer_ptr_, steer_fresh);
+      if (preview_trajectory_ && current_odometry_->header.frame_id == "map" &&
+          current_odometry_->child_frame_id == "base_link" && target > c_car::kTrimTargetMax &&
+          acc > 0. && velocity.x > .60 && target > speed && brake <= 0.) {
+        const auto & pose = current_odometry_->pose.pose;
+        const auto & q = pose.orientation;
+        const auto residence = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          steady_now - preview_received_).count();
+        straight = preview_.apply(
+          preview_trajectory_->points, sw_ns(preview_trajectory_->header.stamp), preview_sent_ns_,
+          timestamp.nanoseconds(), residence, pose.position.x, pose.position.y,
+          c_car::heading(q.x, q.y, q.z, q.w), speed, cmd_angle, *current_steer_ptr_,
+          steer_fresh, current_odometry_->twist.twist.angular.z);
+        evidence86 = preview_.qualification(
+          preview_trajectory_->points, sw_ns(preview_trajectory_->header.stamp), preview_sent_ns_,
+          timestamp.nanoseconds(), residence, pose.position.x, pose.position.y,
+          c_car::heading(q.x, q.y, q.z, q.w), speed, cmd_angle, *current_steer_ptr_,
+          steer_fresh, current_odometry_->twist.twist.angular.z, elapsed, startup_vehicle_moved_);
+        evidence86.clear87 = evidence86.clear87 && stop87_.clear(
+          timestamp.nanoseconds(), std::chrono::duration_cast<std::chrono::nanoseconds>(
+            steady_now - stop87_received_).count(), speed);
+      } else {
+        preview_.reset();
+      }
+      double demand = c_car::revisedForward(
+        request, revised, velocity.x, speed, target, acc, startup_throttle_limit_,
+        max_accel_cmd_, progress, elapsed, startup_vehicle_moved_, straight);
+      double tested_limit = c_car::kCruiseMax;
+      if (have_high_maps_ && steer_fresh && c_car::allowHighRange(
+            demand, request, revised, velocity.x, speed, target, acc, elapsed,
+            startup_vehicle_moved_, preview_.confirmsStraight(), straight,
+            cmd_angle, *current_steer_ptr_, current_odometry_->twist.twist.angular.z,
+            max_accel_cmd_)) {
+        double a = 0., d = 0.;
+        if (high_base_map_.getThrottle(acc, std::abs(velocity.x), a) &&
+            high_drive_map_.getThrottle(acc, std::abs(velocity.x), d) &&
+            std::isfinite(a) && std::isfinite(d) && a >= c_car::kMapEnd && d >= c_car::kMapEnd) {
+          tested_limit = max_accel_cmd_;
+          demand = std::min({a, d, tested_limit, c_car::kTrialMax});
+        }
+      }
+      sw_map_=revised;sw_demand_=demand;sw_age_=elapsed;
+      return drive_slew_.update(
+        std::chrono::duration<double>(steady_now.time_since_epoch()).count(), demand,
+        elapsed == 0.0 && speed <= 0.05 && !startup_vehicle_moved_, drive_slew_rate_,
+        velocity.x, target, acc, elapsed, startup_vehicle_moved_, tested_limit, evidence86);
+    }
     return c_car::forwardPedal(
       request, velocity.x, speed, target, control.longitudinal.acceleration,
       startup_throttle_limit_, max_accel_cmd_, progress, elapsed, startup_vehicle_moved_);
@@ -508,6 +632,10 @@ void RawVehicleCommandConverterNode::onControlCmd(const Control::ConstSharedPtr 
 
 void RawVehicleCommandConverterNode::onSteering(const Steering::ConstSharedPtr msg)
 {
+  if (!straight_steering_ || straight_steering_->stamp != msg->stamp) {
+    straight_steering_received_ = SteadyClock::now();
+  }
+  straight_steering_ = msg;
   current_steer_ptr_ = std::make_unique<double>(msg->steering_tire_angle);
 }
 

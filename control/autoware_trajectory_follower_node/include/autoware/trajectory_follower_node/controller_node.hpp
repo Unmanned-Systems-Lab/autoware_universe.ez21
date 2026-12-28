@@ -15,6 +15,9 @@
 #ifndef AUTOWARE__TRAJECTORY_FOLLOWER_NODE__CONTROLLER_NODE_HPP_
 #define AUTOWARE__TRAJECTORY_FOLLOWER_NODE__CONTROLLER_NODE_HPP_
 
+#include <std_msgs/msg/int64_multi_array.hpp>
+#include <cstdint>
+#include <initializer_list>
 #include "autoware/trajectory_follower_base/control_horizon.hpp"
 #include "autoware/trajectory_follower_base/lateral_controller_base.hpp"
 #include "autoware/trajectory_follower_base/longitudinal_controller_base.hpp"
@@ -105,6 +108,25 @@ private:
     this, "~/input/current_operation_mode", rclcpp::QoS{1}.transient_local()};
 
   // Publishers
+  int64_t sw_take_{0};
+
+  // SW history telemetry v1. No callback, disk I/O or reliable queue.
+  using SWTrace = std_msgs::msg::Int64MultiArray;
+  rclcpp::Publisher<SWTrace>::SharedPtr sw_pub_;
+  static int64_t sw_ns(const builtin_interfaces::msg::Time & s) noexcept {
+    return int64_t(s.sec)*1000000000LL+s.nanosec;
+  }
+  static int64_t sw_micro(double x) noexcept {
+    return x > -1.e6 && x < 1.e6 ? static_cast<int64_t>(x*1.e6) : INT64_MIN;
+  }
+  void sw_send(std::initializer_list<int64_t> values) const noexcept {
+    try {
+      if (!sw_pub_ || !sw_pub_->get_subscription_count()) return;
+      SWTrace t;
+      t.data.assign(values.begin(),values.end());
+      sw_pub_->publish(t);
+    } catch (...) { /* diagnostics are best effort */ }
+  }
   rclcpp::Publisher<autoware_control_msgs::msg::Control>::SharedPtr control_cmd_pub_;
   rclcpp::Publisher<Float64Stamped>::SharedPtr pub_processing_time_lat_ms_;
   rclcpp::Publisher<Float64Stamped>::SharedPtr pub_processing_time_lon_ms_;

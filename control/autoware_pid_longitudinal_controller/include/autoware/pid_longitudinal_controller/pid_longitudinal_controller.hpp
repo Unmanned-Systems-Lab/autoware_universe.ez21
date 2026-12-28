@@ -17,6 +17,7 @@
 
 #include "autoware/pid_longitudinal_controller/debug_values.hpp"
 #include "autoware/pid_longitudinal_controller/launch_recovery.hpp"
+#include "autoware/pid_longitudinal_controller/falling_speed.hpp"
 #include "autoware/pid_longitudinal_controller/longitudinal_controller_utils.hpp"
 #include "autoware/pid_longitudinal_controller/lowpass_filter.hpp"
 #include "autoware/pid_longitudinal_controller/pid.hpp"
@@ -42,6 +43,7 @@
 #include "tf2_msgs/msg/tf_message.hpp"
 #include "visualization_msgs/msg/marker.hpp"
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -148,6 +150,9 @@ private:
   bool m_enable_keep_stopped_until_steer_convergence;
   bool m_in_curve{false};
   LaunchRecovery m_launch_recovery{};
+  ccar::FallingSpeed m_falling_speed{};
+  std::optional<std::chrono::steady_clock::time_point> m_new_plan_at{};
+  bool m_plan_valid_this_tick{false};
 
   // smooth stop transition
   struct StateTransitionParams

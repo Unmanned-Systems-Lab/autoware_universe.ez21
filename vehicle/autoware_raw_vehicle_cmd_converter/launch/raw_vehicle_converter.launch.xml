@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <launch>
   <arg name="input_control_cmd" default="/control/command/control_cmd"/>
+  <arg name="input_trajectory" default="/planning/trajectory"/>
   <arg name="input_odometry" default="/localization/kinematic_state"/>
   <arg name="input_accel" default="/localization/acceleration"/>
   <arg name="input_steering" default="/vehicle/status/steering_status"/>
@@ -17,7 +18,14 @@
 
   <node pkg="autoware_raw_vehicle_cmd_converter" exec="autoware_raw_vehicle_cmd_converter_node" name="raw_vehicle_cmd_converter" output="screen">
     <param from="$(var config_file)" allow_substs="true"/>
+    <!-- Autonomous forward pedal calibration. Keep the original paired base and brake maps. -->
+    <param name="max_throttle" value="0.90"/>
+    <param name="trial_forward_base_csv" value="$(find-pkg-share autoware_raw_vehicle_cmd_converter)/config/trial_base.csv"/>
+    <param name="trial_forward_drive_csv" value="$(find-pkg-share autoware_raw_vehicle_cmd_converter)/config/trial_D.csv"/>
+    <param name="csv_path_drive_accel_map" value="$(find-pkg-share autoware_raw_vehicle_cmd_converter)/config/accel_map_D.csv"/>
+    <param name="drive_slew_rate" value="0.15"/>
     <remap from="~/input/control_cmd" to="$(var input_control_cmd)"/>
+    <remap from="~/input/trajectory" to="$(var input_trajectory)"/>
     <remap from="~/input/odometry" to="$(var input_odometry)"/>
     <remap from="~/input/accel" to="$(var input_accel)"/>
     <remap from="~/input/steering" to="$(var input_steering)"/>

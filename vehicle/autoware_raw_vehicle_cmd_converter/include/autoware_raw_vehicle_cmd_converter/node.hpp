@@ -15,7 +15,14 @@
 #ifndef AUTOWARE_RAW_VEHICLE_CMD_CONVERTER__NODE_HPP_
 #define AUTOWARE_RAW_VEHICLE_CMD_CONVERTER__NODE_HPP_
 
+#include <std_msgs/msg/int64_multi_array.hpp>
+#include <cstdint>
+#include <initializer_list>
 #include "autoware_raw_vehicle_cmd_converter/accel_map.hpp"
+#include "autoware_raw_vehicle_cmd_converter/drive_slew.hpp"
+#include "autoware_raw_vehicle_cmd_converter/straight_preview.hpp"
+#include <autoware_planning_msgs/msg/trajectory.hpp>
+#include <autoware_internal_planning_msgs/msg/planning_factor_array.hpp>
 #include "autoware_raw_vehicle_cmd_converter/brake_map.hpp"
 #include "autoware_raw_vehicle_cmd_converter/pid.hpp"
 #include "autoware_raw_vehicle_cmd_converter/steer_map.hpp"
@@ -89,6 +96,25 @@ public:
   explicit RawVehicleCommandConverterNode(const rclcpp::NodeOptions & node_options);
 
   //!< @brief topic publisher for low level vehicle command
+  double sw_map_{-1.},sw_demand_{-1.},sw_age_{-1.};
+
+  // SW history telemetry v1. No callback, disk I/O or reliable queue.
+  using SWTrace = std_msgs::msg::Int64MultiArray;
+  rclcpp::Publisher<SWTrace>::SharedPtr sw_pub_;
+  static int64_t sw_ns(const builtin_interfaces::msg::Time & s) noexcept {
+    return int64_t(s.sec)*1000000000LL+s.nanosec;
+  }
+  static int64_t sw_micro(double x) noexcept {
+    return x > -1.e6 && x < 1.e6 ? static_cast<int64_t>(x*1.e6) : INT64_MIN;
+  }
+  void sw_send(std::initializer_list<int64_t> values) const noexcept {
+    try {
+      if (!sw_pub_ || !sw_pub_->get_subscription_count()) return;
+      SWTrace t;
+      t.data.assign(values.begin(),values.end());
+      sw_pub_->publish(t);
+    } catch (...) { /* diagnostics are best effort */ }
+  }
   rclcpp::Publisher<ActuationCommandStamped>::SharedPtr pub_actuation_cmd_;
   rclcpp::Publisher<Steering>::SharedPtr pub_steering_status_;
   rclcpp::Publisher<Control>::SharedPtr pub_compensated_control_cmd_;
@@ -117,6 +143,11 @@ public:
   Control::ConstSharedPtr control_cmd_ptr_;
   rclcpp::Time control_cmd_stamp_;
   AccelMap accel_map_;
+  AccelMap drive_accel_map_;
+  AccelMap high_base_map_, high_drive_map_;
+  bool have_high_maps_{false};
+  double drive_slew_rate_{0.0};
+  c_car::DriveSlew drive_slew_;
   BrakeMap brake_map_;
   SteerMap steer_map_;
   VGR vgr_;
@@ -176,6 +207,18 @@ private:
   rclcpp::Subscription<OperationModeState>::SharedPtr sub_startup_gate_mode_;
   OperationModeState::ConstSharedPtr startup_gate_mode_;
   SteadyClock::time_point startup_mode_received_{};
+  using PreviewTrajectory = autoware_planning_msgs::msg::Trajectory;
+  rclcpp::Subscription<PreviewTrajectory>::SharedPtr sub_preview_;
+  PreviewTrajectory::ConstSharedPtr preview_trajectory_;
+  SteadyClock::time_point preview_received_{};
+  int64_t preview_sent_ns_{0};
+  c_car::Preview preview_;
+  using StopFactors87 = autoware_internal_planning_msgs::msg::PlanningFactorArray;
+  rclcpp::Subscription<StopFactors87>::SharedPtr sub_stop87_;
+  rise87::StopView stop87_;
+  SteadyClock::time_point stop87_received_{};
+  Steering::ConstSharedPtr straight_steering_;
+  SteadyClock::time_point straight_steering_received_{};
   SteadyClock::time_point startup_control_received_{};
   SteadyClock::time_point startup_odometry_received_{};
   std::optional<SteadyClock::time_point> startup_begin_;
